@@ -7,7 +7,7 @@ use common::{assert_index_integrity, occurrence_text};
 use protobuf::Message;
 use scip::symbol::parse_symbol;
 use scip::types::{Document, Index, SymbolRole};
-use scip_erlang::glean::{Declaration, Facts, FileLines, Span};
+use scip_erlang::glean::{Declaration, Facts, FileLines, ReadOptions, Span};
 use scip_erlang::index::{IndexOptions, build, write_atomic};
 use scip_erlang::source::Source;
 use scip_erlang::symbols::SymbolOptions;
@@ -451,15 +451,79 @@ fn output_is_independent_of_glean_fact_order() {
 }
 
 #[test]
+fn streaming_reader_warns_on_unknown_predicates_by_default_and_handles_reversed_object_keys() {
+    let mut groups: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
+    groups.push(json!({"predicate": "erlang.FuturePredicate.3", "facts": [{"key": {"x": 1}}]}));
+    let input = serde_json::to_vec(&groups).unwrap();
+
+    // Default forward-compatible mode warns and skips unknown predicates.
+    let facts = Facts::read(input.as_slice()).unwrap();
+    assert!(
+        facts
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("erlang.FuturePredicate.3"))
+    );
+    let output = build(facts, &options()).unwrap();
+    assert_eq!(
+        output.index.write_to_bytes().unwrap(),
+        fixture().write_to_bytes().unwrap()
+    );
+
+    // Strict schema mode rejects unknown predicates.
+    assert!(
+        Facts::read_with_options(
+            input.as_slice(),
+            ReadOptions {
+                strict_schema: true
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported")
+    );
+
+    // Reversed object keys ("facts" before "predicate") produce identical output.
+    let mut reversed_keys = String::from("[");
+    for (idx, group) in serde_json::from_slice::<Vec<Value>>(FACTS)
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        if idx > 0 {
+            reversed_keys.push(',');
+        }
+        reversed_keys.push_str("{\"facts\":");
+        reversed_keys.push_str(&serde_json::to_string(&group["facts"]).unwrap());
+        reversed_keys.push_str(",\"predicate\":");
+        reversed_keys.push_str(&serde_json::to_string(&group["predicate"]).unwrap());
+        reversed_keys.push('}');
+    }
+    reversed_keys.push(']');
+    let reversed_index = build(Facts::read(reversed_keys.as_bytes()).unwrap(), &options())
+        .unwrap()
+        .index;
+    assert_eq!(
+        reversed_index.write_to_bytes().unwrap(),
+        fixture().write_to_bytes().unwrap()
+    );
+}
+
+#[test]
 fn rejects_unknown_schema_conflicts_stale_sources_and_invalid_fact_offsets() {
     let mut groups: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
     groups.push(json!({"predicate": "erlang.NewThing.3", "facts": []}));
     let input = serde_json::to_vec(&groups).unwrap();
     assert!(
-        Facts::read(input.as_slice())
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported")
+        Facts::read_with_options(
+            input.as_slice(),
+            ReadOptions {
+                strict_schema: true
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported")
     );
 
     // Conflicting src.File path for the same id.

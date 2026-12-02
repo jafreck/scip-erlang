@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use scip_erlang::elp::ExportOptions;
-use scip_erlang::glean::Facts;
+use scip_erlang::glean::{Facts, ReadOptions};
 use scip_erlang::index::{IndexOptions, build, write_atomic};
 use scip_erlang::symbols::SymbolOptions;
 
@@ -44,9 +45,17 @@ struct IndexArgs {
     #[arg(long, conflicts_with = "from_glean")]
     escript: Option<PathBuf>,
 
+    /// Maximum time in seconds to wait for ELP before aborting.
+    #[arg(long, value_name = "SECONDS", conflicts_with = "from_glean", value_parser = positive_seconds)]
+    timeout: Option<Duration>,
+
     /// Convert a saved erlang.2 Glean export instead of invoking ELP.
     #[arg(long, conflicts_with = "elp")]
     from_glean: Option<PathBuf>,
+
+    /// Fail on unrecognized ELP Glean predicates instead of warning and skipping them.
+    #[arg(long)]
+    strict_schema: bool,
 
     /// Package version for an OTP application; repeat for multiple applications.
     #[arg(long, value_name = "APP=VERSION", value_parser = application_version)]
@@ -55,6 +64,16 @@ struct IndexArgs {
     /// Name otherwise unknown owning applications; prefer configuring ELP correctly.
     #[arg(long)]
     application_name: Option<String>,
+}
+
+fn positive_seconds(value: &str) -> std::result::Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| "expected a positive integer number of seconds".to_string())?;
+    if seconds == 0 {
+        return Err("timeout must be greater than zero".into());
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 fn validate_cli_component(label: &str, value: &str) -> std::result::Result<(), String> {
@@ -135,12 +154,16 @@ fn run(args: IndexArgs) -> Result<()> {
         validate_cli_component("--application-name", application)
             .map_err(|msg| anyhow::anyhow!("{msg}"))?;
     }
+    let read_options = ReadOptions {
+        strict_schema: args.strict_schema,
+    };
     let facts = match args.from_glean {
         Some(path) => {
             protect_input(&output, &path)?;
-            Facts::read(
+            Facts::read_with_options(
                 File::open(&path)
                     .with_context(|| format!("cannot open saved Glean facts {}", path.display()))?,
+                read_options,
             )?
         }
         None => {
@@ -157,7 +180,12 @@ fn run(args: IndexArgs) -> Result<()> {
                 &executable,
                 &project,
                 &root,
-                &ExportOptions { erl, escript },
+                &ExportOptions {
+                    erl,
+                    escript,
+                    timeout: args.timeout,
+                    read: read_options,
+                },
             )?
         }
     };

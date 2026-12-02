@@ -1,11 +1,13 @@
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::glean::Facts;
+use crate::glean::{Facts, ReadOptions};
 
 pub const TESTED_ELP_RELEASE: &str = "2026-11-30";
 
@@ -13,6 +15,8 @@ pub const TESTED_ELP_RELEASE: &str = "2026-11-30";
 pub struct ExportOptions {
     pub erl: Option<PathBuf>,
     pub escript: Option<PathBuf>,
+    pub timeout: Option<Duration>,
+    pub read: ReadOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +30,62 @@ struct Metrics {
 
 pub fn export(executable: &Path, project: &Path, root: &Path) -> Result<Facts> {
     export_with_options(executable, project, root, &ExportOptions::default())
+}
+
+fn run_command_with_timeout(
+    command: &mut Command,
+    executable: &Path,
+    timeout: Option<Duration>,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "cannot execute {}; install ELP (tested release {TESTED_ELP_RELEASE}) \
+                 and a matching Erlang/OTP runtime, or use --elp",
+                executable.display()
+            )
+        })?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("failed to capture ELP stdout pipe")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout.read_to_end(&mut buf);
+        (buf, res)
+    });
+
+    let status = match timeout {
+        None => child.wait().context("failed waiting for ELP process")?,
+        Some(limit) => {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().context("failed polling ELP process")? {
+                    break status;
+                }
+                if start.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Detach stdout reader: grandchild processes (e.g. rebar3/erl) may still hold the pipe.
+                    drop(reader);
+                    bail!(
+                        "ELP timed out after {}s; increase --timeout or inspect build tool hooks",
+                        limit.as_secs()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+
+    let (bytes, read_res) = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("ELP stdout reader thread panicked"))?;
+    read_res.context("failed reading ELP stdout")?;
+    Ok((status, bytes))
 }
 
 pub fn export_with_options(
@@ -44,27 +104,19 @@ pub fn export_with_options(
     if let Some(escript) = &options.escript {
         command.arg("--escript").arg(escript);
     }
-    let output = command
+    command
         .arg("glean")
         .arg("--project")
         .arg(project)
         .arg("--to")
         .arg(&destination)
         .arg("--print-metrics")
-        .current_dir(root)
-        .stderr(Stdio::inherit())
-        .output()
-        .with_context(|| {
-            format!(
-                "cannot execute {}; install ELP (tested release {TESTED_ELP_RELEASE}) \
-                 and a matching Erlang/OTP runtime, or use --elp",
-                executable.display()
-            )
-        })?;
+        .current_dir(root);
+
+    let (status, stdout) = run_command_with_timeout(&mut command, executable, options.timeout)?;
     ensure!(
-        output.status.success(),
-        "ELP failed with {}; no SCIP index was written",
-        output.status
+        status.success(),
+        "ELP failed with {status}; no SCIP index was written"
     );
     let actual_bytes = std::fs::metadata(&destination)
         .with_context(|| {
@@ -74,8 +126,11 @@ pub fn export_with_options(
             )
         })?
         .len();
-    validate_metrics(&output.stdout, actual_bytes)?;
-    Facts::read(File::open(&destination).context("cannot open ELP export")?)
+    validate_metrics(&stdout, actual_bytes)?;
+    Facts::read_with_options(
+        File::open(&destination).context("cannot open ELP export")?,
+        options.read,
+    )
 }
 
 pub fn validate_metrics(stdout: &[u8], actual_bytes: u64) -> Result<()> {
