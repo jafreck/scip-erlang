@@ -21,13 +21,17 @@ pass.
 
 ## Highlights
 
-- **Full semantic resolution** — arity-qualified functions, modules, types,
-  opaque types, records, record fields, macros (with and without arity),
-  headers (`-include` / `-include_lib`), `-import` aliases, and behaviour
-  callbacks.
-- **Cross-application & OTP navigation** — distinguishes first-party/dependency
-  applications (`hex`) from Erlang/OTP libraries (`otp`), emitting external
-  symbols for dependencies and stdlib/ERTS references.
+- **Full semantic resolution** — arity-qualified functions (including every
+  clause head of multi-clause definitions), modules (including remote call/type
+  qualifiers like `beta` in `beta:twice(X)`), types, opaque types, records
+  (including macro-named `-record(?MODULE, ...)` and `-record(?STATE, ...)`),
+  record fields (including synthesized definitions for `.hrl` headers), macros
+  (with and without arity), headers (`-include` / `-include_lib`), `-import`
+  aliases, and behaviour callbacks.
+- **Automatic package versioning** — discovers literal versions automatically
+  from `.app.src`, `.app`, and `rebar.lock` (Hex packages and Git tags/refs),
+  supports `--otp-version` for OTP libraries, and lets `--application-version`
+  override any package.
 - **Behaviour relationships** — attaches `is_implementation` and `is_reference`
   SCIP relationships from implementing functions to both project-local and OTP
   behaviour callbacks (such as `gen_server`).
@@ -37,13 +41,20 @@ pass.
   `override_documentation`.
 - **Rich hover metadata** — preserves `-spec`, `-type`, `-opaque`, and
   `-record` signatures without duplicating code blocks in prose documentation,
-  alongside `-moduledoc`, `-doc`, EDoc, deprecation reasons, and macro
-  expansions.
-- **Deterministic & safe** — byte-for-byte reproducible output independent of
-  ELP fact order, strict schema/metrics validation, atomic file replacement,
-  and protection against overwriting project inputs or source files.
-- **Offline conversion** — converts saved ELP `erlang.2` Glean exports
-  (`--from-glean`) without requiring Erlang or ELP on the conversion machine.
+  renders OTP 27 `-doc` and `-moduledoc` attributes into clean markdown prose,
+  and retains deprecation reasons and macro expansions.
+- **Production resilience & scale** — streams ELP's Glean JSON directly into
+  typed structs without intermediate DOM trees, tolerates unknown future ELP
+  predicates with a warning (`--strict-schema` to reject), supports legacy
+  Latin-1 (`%% coding: latin-1`) files and OTP 27 sigils/triple-quoted strings,
+  supports `--timeout`, `--allow-partial`, `--exclude`, and safe raw-span
+  fallback (`--strict-spans` to fail hard).
+- **Deterministic & safe** — byte-for-byte reproducible output (verified across
+  repeated live runs and real-world Erlang repositories up to 96k+ occurrences),
+  atomic file replacement, and protection against overwriting inputs or sources.
+- **Drop-in Docker & offline conversion** — includes a multi-arch `Dockerfile`
+  bundling `scip-erlang` + ELP + OTP 27.3 + Rebar3, plus `--from-glean` offline
+  conversion without an Erlang installation.
 
 ---
 
@@ -89,6 +100,26 @@ scip-erlang index \
 ---
 
 ## Installation
+
+### Docker (zero toolchain setup — recommended for CI)
+
+The included [Dockerfile](Dockerfile) bundles `scip-erlang`, ELP `2026-11-30`,
+Erlang/OTP `27.3`, and Rebar3 `3.24.0` (all cryptographically verified via
+SHA-256) for `linux/amd64` and `linux/arm64`:
+
+```sh
+docker build -t scip-erlang .
+docker run --rm -v /path/to/project:/workspace scip-erlang \
+  index --project /workspace --otp-version 27.3
+```
+
+### Prebuilt binaries
+
+Tagged releases (`v*`) publish checksummed archives (`SHA256SUMS.txt`) for
+Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`)
+on the [GitHub Releases](https://github.com/jafreck/scip-erlang/releases) page.
+
+### From source
 
 ```sh
 gh repo clone jafreck/scip-erlang
@@ -178,8 +209,15 @@ scip-erlang index [OPTIONS]
 | `--elp <PATH>` | `elp` | Path or executable name for ELP (conflicts with `--from-glean`). |
 | `--erl <PATH>` | *(from `PATH`)* | Path to `erl` forwarded to ELP (conflicts with `--from-glean`). |
 | `--escript <PATH>` | *(from `PATH`)* | Path to `escript` forwarded to ELP (conflicts with `--from-glean`). |
+| `--timeout <SECONDS>` | *(none)* | Maximum time to wait for ELP before terminating the subprocess (conflicts with `--from-glean`). |
+| `--allow-partial` | `false` | Proceed with a warning when ELP reports per-file indexing errors instead of aborting (conflicts with `--from-glean`). |
 | `--from-glean <PATH>` | *(none)* | Convert a saved ELP `erlang.2` JSON export instead of invoking ELP. |
-| `--application-version <APP=VERSION>` | *(none)* | Package version for an OTP application; repeatable. Omitted applications use SCIP's `.` placeholder. |
+| `--exclude <PATTERN>` | *(none)* | Exclude relative paths or glob patterns (e.g. `test/`, `**/*_SUITE.erl`); repeatable. |
+| `--strict-schema` | `false` | Fail on unrecognized ELP Glean predicates instead of warning and skipping them. |
+| `--strict-spans` | `false` | Fail instead of falling back to raw ELP spans when identifier narrowing cannot locate a token. |
+| `--application-version <APP=VERSION>` | *(auto-discovered)* | Package version override for an OTP application; repeatable. Takes precedence over auto-discovered versions. |
+| `--otp-version <VERSION>` | *(none)* | Default package version for Erlang/OTP standard applications (e.g. `27.3`). |
+| `--no-auto-versions` | `false` | Disable automatic version discovery from `.app.src`, `.app`, and `rebar.lock`. |
 | `--application-name <NAME>` | *(none)* | Explicit package name if ELP reports an owning application as `unknown`. |
 
 ---
@@ -188,14 +226,14 @@ scip-erlang index [OPTIONS]
 
 | Erlang Construct | Example SCIP Symbol | SCIP `Kind` | Notes |
 |---|---|---|---|
-| Module | `scip-erlang hex alpha 0.1.0 alpha/` | `Module` | Includes `-moduledoc`, behaviours list, and ExDoc links. |
-| Function | `scip-erlang hex alpha 0.1.0 alpha/run(1).` | `Function` | Arity-disambiguated; carries `-spec`, `-doc`/EDoc, export/NIF/on_load/deprecation metadata, and function `enclosing_range`. |
-| Behaviour callback | `scip-erlang otp stdlib . gen_server/callbacks/init(1).` | `AbstractMethod` | Implementing functions link via `Relationship` (`is_implementation` + `is_reference`) without duplicate overlapping occurrences. |
+| Module | `scip-erlang hex alpha 0.1.0 alpha/` | `Module` | Includes `-moduledoc`, behaviours list, ExDoc links, and remote call/type qualifier references (`beta` in `beta:twice(X)`). |
+| Function | `scip-erlang hex alpha 0.1.0 alpha/run(1).` | `Function` | Arity-disambiguated; marks every head of multi-clause functions; carries `-spec`, cleaned `-doc`/EDoc prose, export/NIF/on_load/deprecation metadata, and function `enclosing_range`. |
+| Behaviour callback | `scip-erlang otp stdlib 27.3 gen_server/callbacks/init(1).` | `AbstractMethod` | Implementing functions link via `Relationship` (`is_implementation` + `is_reference`) without duplicate overlapping occurrences. |
 | Macro (constant) | `scip-erlang hex alpha 0.1.0 ` `` `shared.hrl` `` `/VALUE!` | `Macro` | Usage occurrences carry expanded code in `override_documentation`. |
 | Macro (with arity) | `scip-erlang hex alpha 0.1.0 ` `` `shared.hrl` `` `/` `` `ADD/1` `` `!` | `Macro` | Distinguishes `VALUE` from `VALUE/0` and `ADD/1`. |
 | Type / `-opaque` | `scip-erlang hex beta 0.2.0 beta/types/` `` `tagged/1` `` `#` | `TypeAlias` | Arity-disambiguated; carries full `-type` / `-opaque` signature. |
-| Record | `scip-erlang hex alpha 0.1.0 alpha/records/local#` | `Struct` | Carries full `-record(...)` signature. |
-| Record field | `scip-erlang hex alpha 0.1.0 alpha/records/local#value.` | `Field` | Resolved in definitions, patterns, constructions, updates, accesses, and `#rec.field` indexes. |
+| Record | `scip-erlang hex alpha 0.1.0 alpha/records/local#` | `Struct` | Carries full `-record(...)` signature, including macro-named records (`-record(?MODULE, ...)`). |
+| Record field | `scip-erlang hex alpha 0.1.0 alpha/records/local#value.` | `Field` | Resolved in definitions (including synthesized definitions inside `.hrl` headers), patterns, constructions, updates, accesses, and `#rec.field` indexes. |
 | Header | `scip-erlang hex alpha 0.1.0 headers/` `` `shared.hrl` `` `:` | `File` | `-include` / `-include_lib` occurrences carry `SymbolRole::Import` on the quoted path literal. |
 | Local variable | `local 639` | `Variable` | File-scoped with binding byte offset ID, `enclosing_symbol`, `Definition \| WriteAccess` vs `ReadAccess`, and eqWAlizer types. |
 
@@ -203,10 +241,16 @@ scip-erlang index [OPTIONS]
 
 - OTP applications (`AppType::Otp`) use the `otp` package manager; project and
   third-party applications use `hex` as the Erlang ecosystem namespace.
-- ELP's `erlang.2` export does not include application version numbers.
-  Unspecified versions emit SCIP's `.` placeholder; pass
-  `--application-version APP=VERSION` when cross-repository navigation or
-  version disambiguation is required.
+- By default, `scip-erlang` automatically discovers versions after ELP finishes
+  (so Rebar3-fetched dependencies are included on the first run) in ascending
+  precedence:
+  1. `rebar.lock` (Hex package versions and Git tags/refs)
+  2. Dependency `.app` / `.app.src` files (`deps/`, `_build/`)
+  3. First-party `.app.src` / `.app` files (literal `{vsn, "..."}` strings)
+  4. Explicit CLI `--application-version APP=VERSION` overrides
+- Pass `--otp-version 27.3` to version Erlang/OTP standard applications, or
+  `--no-auto-versions` to disable automatic discovery. Unspecified versions emit
+  SCIP's `.` placeholder.
 - Quoted Erlang atoms (such as `'strange-module':'with space'/1`) are unquoted
   and canonically escaped using SCIP backtick syntax.
 
@@ -263,18 +307,19 @@ Rebar3 / Buck2 / build_info.json
                │
                ▼
    elp --color never glean --print-metrics
-               │  (validated metrics + erlang.2 JSON)
+               │  (validated metrics + streaming erlang.2 JSON)
                ▼
-  ┌────────────────────────────────────────────────────────┐
-  │  scip-erlang                                           │
-  │  src/elp.rs     — Subprocess execution & metric checks │
-  │  src/glean.rs   — Strict erlang.2 schema decoding      │
-  │  src/source.rs  — Path confinement, UTF-8 ranges,      │
-  │                   Erlang/OTP 27 token narrowing        │
-  │  src/symbols.rs — Canonical SCIP symbol formatting     │
-  │  src/index.rs   — Semantic graph → SCIP protobuf +     │
-  │                   atomic temp-file persistence         │
-  └────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────┐
+  │  scip-erlang                                            │
+  │  src/elp.rs      — Subprocess execution, timeout, checks│
+  │  src/glean.rs    — Streaming erlang.2 serde visitor     │
+  │  src/versions.rs — .app.src / .app / rebar.lock parser  │
+  │  src/source.rs   — Path confinement, Latin-1/UTF-8,     │
+  │                    OTP 27 sigils & token narrowing      │
+  │  src/symbols.rs  — Canonical SCIP symbol formatting     │
+  │  src/index.rs    — Semantic graph → SCIP protobuf +     │
+  │                    atomic temp-file persistence         │
+  └─────────────────────────────────────────────────────────┘
                │
                ▼
           index.scip
@@ -283,6 +328,26 @@ Rebar3 / Buck2 / build_info.json
 ELP is invoked as an external binary rather than vendoring its internal Rust
 workspace, keeping `scip-erlang` lightweight to compile and easy to upgrade as
 new ELP/OTP releases ship.
+
+---
+
+## Real-World Corpus Validation
+
+Tested end-to-end with `--strict-spans`, zero duplicate occurrence ranges, and
+byte-for-byte determinism across repeated runs on production open-source Erlang
+codebases:
+
+| Repository | Build System | Documents | Symbols | Occurrences |
+|---|---|---:|---:|---:|
+| `eproxus/meck` *(CI)* | Rebar3 | 22 | 2,218 | 8,629 |
+| `talentdeficit/jsx` | Rebar3 | 10 | 3,377 | 10,706 |
+| `ninenines/ranch` | `build_info.json` | 17 | 2,451 | 7,822 |
+| `ninenines/cowlib` *(CI)* | `build_info.json` | 29 | 12,874 | 37,089 |
+| `ninenines/gun` | Rebar3 | 89 | 27,039 | 90,212 |
+| `rabbitmq/ra` | Rebar3 | 99 | 28,193 | 96,610 |
+
+CI continuously validates pinned commits of `eproxus/meck` and
+`ninenines/cowlib` alongside the Docker image smoke test.
 
 ---
 
@@ -297,15 +362,8 @@ cargo build --locked --release
 
 ### Offline tests (no Erlang required)
 
-`cargo test --all-targets` runs 21 offline tests across `tests/semantic.rs` and
-`tests/cli.rs` using a real checked-in ELP export (`tests/fixtures/workspace/glean.json`):
-
-- Cross-application, dependency, OTP, and `-import` resolution
-- Behaviour callback `is_implementation` / `is_reference` relationships (local and OTP `gen_server`)
-- Zero overlapping occurrences, definition-only `enclosing_range`, and non-duplicated signatures
-- Shadowed locals, eqWAlizer types, and narrowed occurrence `override_documentation`
-- OTP 27 triple-quoted strings, base-N literals (`16#ff`), character escapes, quoted atoms, CRLF, and UTF-8 columns
-- Fact-order independence, schema/offset/conflict rejection, path confinement, symlinked roots, CLI flags, and atomic write protection
+`cargo test --all-targets` runs 29 offline tests across `tests/semantic.rs` and
+`tests/cli.rs` using a real checked-in ELP export (`tests/fixtures/workspace/glean.json`).
 
 ### Live integration tests (ELP + OTP + Rebar3)
 
@@ -324,6 +382,8 @@ ELP=/path/to/elp SCIP=/path/to/scip cargo test --locked --test live -- --ignored
    identical without mutating the repository.
 3. A standalone `gen_server` project passes default `--output`, determinism,
    and `scip lint` checks.
+4. Legacy Latin-1 (`%% coding: latin-1`) and OTP 27 sigils index cleanly,
+   deterministically, and pass `scip lint`.
 
 After modifying any fixture under `tests/fixtures/workspace/`, regenerate the
 checked-in export:
@@ -340,49 +400,23 @@ offsets remain valid on Windows.
 
 ---
 
-## Known Limitations & Remaining Gaps
+## Known Limitations
 
-### Upstream ELP / `erlang.2` limitations
-
-- **Header record-field definitions:** ELP's Glean exporter currently emits
-  record-field definition locations only for modules, not `.hrl` headers.
-  References to fields of records defined in `.hrl` files keep accurate SCIP
-  identities, but remain in `external_symbols` until ELP exports `.hrl` field
-  definitions.
-- **Duplicate header basenames within one app:** ELP's `HeaderDecl` identifies
-  headers by `(app, basename)` rather than relative path, so two `.hrl` files
-  with the same filename in one application share a header symbol.
 - **Dynamic dispatch & metaprogramming:** Dynamic calls (`apply/3`, variable
   module/function calls), parse transforms, and conditionally excluded
   preprocessor branches have the same coverage as ELP.
-- **No automatic application versions in Glean:** ELP does not emit `.app.src`
-  or `rebar.lock` versions into `erlang.2`; callers must pass
-  `--application-version APP=VERSION` for versioned cross-repo identities.
-- **Raw `-doc` attribute text:** ELP exports OTP 27 `-doc` attributes as raw
-  source syntax (e.g., `-doc "Doubles an integer.".`) rather than stripped
-  markdown prose, unlike `-moduledoc`.
+- **Duplicate header basenames within one app:** Upstream ELP's `HeaderDecl`
+  identifies headers by `(app, basename)` rather than relative path, so two
+  `.hrl` files with the same filename in one application share a header symbol.
+- **Dynamic `{vsn, git}` / `{vsn, {cmd, ...}}` versions:** Auto-discovery only
+  reads literal string versions from `.app.src`/`.app` and `rebar.lock`; pass
+  `--application-version APP=VERSION` for dynamically computed versions.
 - **Erlang-to-Thrift bridge:** ELP's `erlang.ErlangToThrift.2` facts are not
   translated into cross-language SCIP relationships (an explicit warning is
   emitted when present).
-
-### `scip-erlang` indexer gaps
-
-- **Whole-project batch indexing only:** There is no incremental indexing mode,
-  and saved JSON exports are loaded into memory rather than streamed.
-- **No automatic `.app.src` / `rebar.lock` version discovery:** Automatically
-  inferring static `{vsn, "..."}` and locked Hex versions (while keeping CLI
-  overrides) is not yet implemented.
-- **Multi-clause function heads:** ELP emits a single `DeclarationLocation` for
-  a function spanning all clauses, so SCIP records the `Definition` occurrence
-  on the first clause head rather than every clause head.
-- **Module-name references in remote calls:** For `beta:twice(X)`, ELP emits a
-  reference to `beta/twice(1).` on `twice` and does not emit a separate module
-  occurrence on the `beta` qualifier token.
-- **UTF-8 sources only:** Latin-1 (`%% coding: latin-1`) Erlang source files
-  are rejected rather than transcoded.
-- **No prebuilt release binaries yet:** Users currently build from source via
-  `cargo install`; a tagged GitHub Release workflow publishing cross-platform
-  binaries is a natural next step.
+- **Whole-project batch indexing:** Indexing runs per project snapshot rather
+  than incrementally. While JSON ingestion streams directly into typed structs,
+  the resulting SCIP `Index` is assembled in memory before atomic write.
 
 ---
 
