@@ -1,0 +1,3 @@
+-module(alpha_behaviour).
+-callback handle(term()) -> term().
+-optional_callbacks([handle/1]).

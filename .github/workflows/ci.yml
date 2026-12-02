@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust ${{ matrix.rust }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: stable
+          - os: macos-latest
+            rust: stable
+          - os: windows-latest
+            rust: stable
+          - os: ubuntu-latest
+            rust: 1.85.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+
+  semantic:
+    name: Live ELP / OTP 27
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27.3"
+          rebar3-version: "3.24.0"
+      - name: Install pinned ELP and SCIP tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/elp" "$RUNNER_TEMP/scip"
+          gh release download 2026-11-30 --repo WhatsApp/erlang-language-platform \
+            --pattern elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz \
+            --dir "$RUNNER_TEMP/elp"
+          cd "$RUNNER_TEMP/elp"
+          echo "10b9d523e49033f7ac8e4c4a66c9d1043679175544900b75a9957ddd8324d3c6  elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz" | sha256sum --check
+          tar -xzf elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz elp
+          echo "$RUNNER_TEMP/elp" >> "$GITHUB_PATH"
+          gh release download v0.10.0 --repo scip-code/scip \
+            --pattern 'scip-linux-amd64.tar.gz*' --dir "$RUNNER_TEMP/scip"
+          cd "$RUNNER_TEMP/scip"
+          sha256sum --check scip-linux-amd64.tar.gz.sha256
+          tar -xzf scip-linux-amd64.tar.gz scip
+          echo "$RUNNER_TEMP/scip" >> "$GITHUB_PATH"
+      - name: Index real Erlang projects and decode SCIP protobuf
+        env:
+          ELP: elp
+          SCIP: scip
+        run: cargo test --locked --test live -- --ignored

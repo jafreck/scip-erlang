@@ -1,0 +1,563 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use scip::types::symbol_information::Kind;
+use scip::types::{
+    Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, Signature,
+    SymbolInformation, SymbolRole, SyntaxKind, TextEncoding, ToolInfo,
+};
+
+use crate::glean::{Declaration, Facts, Key, Named, Span};
+use crate::source::Source;
+use crate::symbols::{SymbolOptions, Symbols, syntax_kind};
+
+#[derive(Debug)]
+pub struct IndexOptions {
+    pub root: PathBuf,
+    pub symbols: SymbolOptions,
+}
+
+pub struct IndexOutput {
+    pub index: Index,
+    pub warnings: Vec<String>,
+}
+
+struct Scope {
+    declaration: Declaration,
+    symbol: String,
+    span: Span,
+}
+
+struct IndexedDocument {
+    source: Source,
+    occurrences: BTreeMap<(u32, u32, String), Occurrence>,
+    defined: BTreeSet<String>,
+    locals: BTreeMap<String, SymbolInformation>,
+    scopes: Vec<Scope>,
+}
+
+impl IndexedDocument {
+    fn enclosing(&self, span: Span) -> Option<&Scope> {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.span.contains(span))
+            .min_by_key(|scope| scope.span.length)
+    }
+
+    fn occurrence(
+        &mut self,
+        span: Span,
+        symbol: &str,
+        roles: i32,
+        syntax: SyntaxKind,
+        documentation: Option<String>,
+        enclosing: Option<Span>,
+    ) -> Result<()> {
+        ensure!(span.length > 0, "cannot emit an empty SCIP occurrence");
+        let range = self.source.range(span)?;
+        let enclosing_range = enclosing
+            .or_else(|| self.enclosing(span).map(|scope| scope.span))
+            .map(|range| self.source.range(range))
+            .transpose()?
+            .unwrap_or_default();
+        let occurrence = self
+            .occurrences
+            .entry((span.start, span.length, symbol.into()))
+            .or_insert_with(|| Occurrence {
+                range,
+                symbol: symbol.into(),
+                syntax_kind: syntax.into(),
+                enclosing_range,
+                ..Default::default()
+            });
+        occurrence.symbol_roles |= roles;
+        if roles & SymbolRole::Definition as i32 != 0 {
+            occurrence.syntax_kind = syntax.into();
+        }
+        if let Some(documentation) = documentation {
+            occurrence.override_documentation.push(documentation);
+        }
+        Ok(())
+    }
+}
+
+fn known_file(facts: &Facts, file: u32) -> Result<&str> {
+    facts
+        .files
+        .get(&file)
+        .map(String::as_str)
+        .with_context(|| format!("ELP fact references unknown file id {file}"))
+}
+
+fn remember(
+    pool: &mut BTreeMap<String, SymbolInformation>,
+    symbols: &Symbols<'_>,
+    declaration: &Declaration,
+) -> Result<String> {
+    let information = symbols.information(declaration)?;
+    let symbol = information.symbol.clone();
+    pool.entry(symbol.clone()).or_insert(information);
+    Ok(symbol)
+}
+
+fn add_signature(signatures: &mut BTreeMap<String, BTreeSet<String>>, symbol: &str, text: &str) {
+    if !text.trim().is_empty() {
+        signatures
+            .entry(symbol.into())
+            .or_default()
+            .insert(text.into());
+    }
+}
+
+pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
+    let root = options
+        .root
+        .canonicalize()
+        .context("cannot resolve project root")?;
+    ensure!(root.is_dir(), "project root is not a directory");
+    let symbols = Symbols {
+        options: &options.symbols,
+        apps: &facts.apps,
+    };
+    for file in facts
+        .locations
+        .iter()
+        .map(|location| location.file)
+        .chain(facts.xrefs.iter().map(|file| file.file))
+        .chain(facts.var_xrefs.iter().map(|file| file.file))
+        .chain(facts.var_locations.iter().map(|location| location.file))
+        .chain(facts.comments.iter().map(|comment| comment.file))
+        .chain(facts.macro_usages.iter().map(|usage| usage.file))
+    {
+        let path = Path::new(known_file(&facts, file)?);
+        ensure!(
+            (path.is_absolute() && !path.starts_with(&root)) || facts.lines.contains_key(&file),
+            "missing src.FileLines for indexed source {}; ELP export may be incomplete",
+            path.display()
+        );
+    }
+    let mut warnings = facts.warnings.clone();
+    let mut documents: BTreeMap<String, IndexedDocument> = BTreeMap::new();
+    let mut file_documents = BTreeMap::new();
+    for (file, lines) in &facts.lines {
+        let path = known_file(&facts, *file)?;
+        if let Some(source) = Source::load(&root, path, lines)? {
+            file_documents.insert(*file, source.relative_path.clone());
+            documents
+                .entry(source.relative_path.clone())
+                .or_insert_with(|| IndexedDocument {
+                    source,
+                    occurrences: BTreeMap::new(),
+                    defined: BTreeSet::new(),
+                    locals: BTreeMap::new(),
+                    scopes: Vec::new(),
+                });
+        }
+    }
+    ensure!(
+        !documents.is_empty(),
+        "no indexed Erlang sources lie inside project root {}",
+        root.display()
+    );
+    let mut pool = BTreeMap::new();
+    let mut signatures = BTreeMap::new();
+    let mut referenced = BTreeSet::new();
+    for declaration in &facts.declarations {
+        remember(&mut pool, &symbols, declaration)?;
+    }
+    for definition in &facts.definitions {
+        let symbol = remember(&mut pool, &symbols, &definition.declaration)?;
+        pool.get_mut(&symbol)
+            .context("missing normalized declaration")?
+            .documentation
+            .extend(definition.documentation.iter().cloned());
+        if let Some(signature) = &definition.signature {
+            add_signature(&mut signatures, &symbol, signature);
+        }
+    }
+    for definition in &facts.module_definitions {
+        let declaration = Declaration::Module(definition.declaration.clone());
+        let symbol = remember(&mut pool, &symbols, &declaration)?;
+        let information = pool
+            .get_mut(&symbol)
+            .context("missing module declaration")?;
+        if !definition.behaviours.is_empty() {
+            let mut behaviours = definition.behaviours.clone();
+            behaviours.sort();
+            behaviours.dedup();
+            information
+                .documentation
+                .push(format!("Behaviours: {}.", behaviours.join(", ")));
+        }
+        if let Some(link) = &definition.exdoc_link {
+            information
+                .documentation
+                .push(format!("[Module documentation]({link})"));
+        }
+    }
+    for location in &facts.locations {
+        known_file(&facts, location.file)?;
+        let symbol = remember(&mut pool, &symbols, &location.declaration)?;
+        let Some(path) = file_documents.get(&location.file) else {
+            continue;
+        };
+        let document = documents.get_mut(path).context("missing source document")?;
+        document.source.slice(location.span)?;
+        document.defined.insert(symbol.clone());
+        if matches!(location.declaration, Declaration::Function(_)) {
+            document.scopes.push(Scope {
+                declaration: location.declaration.clone(),
+                symbol: symbol.clone(),
+                span: location.span,
+            });
+        }
+        if let Some(span) =
+            document
+                .source
+                .identifier_span(location.span, &location.declaration, true)?
+        {
+            document.occurrence(
+                span,
+                &symbol,
+                SymbolRole::Definition as i32,
+                syntax_kind(&location.declaration, true),
+                None,
+                Some(location.span),
+            )?;
+        }
+    }
+    for comment in &facts.comments {
+        known_file(&facts, comment.file)?;
+        let symbol = remember(&mut pool, &symbols, &comment.declaration)?;
+        let text = match &comment.text {
+            Some(text) => Some(text.as_str()),
+            None => file_documents
+                .get(&comment.file)
+                .and_then(|path| documents.get(path))
+                .map(|document| document.source.slice(comment.span))
+                .transpose()?,
+        };
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            pool.get_mut(&symbol)
+                .context("missing documented declaration")?
+                .documentation
+                .push(text.into());
+        }
+    }
+    for file in &facts.xrefs {
+        known_file(&facts, file.file)?;
+        let Some(path) = file_documents.get(&file.file) else {
+            continue;
+        };
+        let document = documents
+            .get_mut(path)
+            .context("missing reference document")?;
+        for xref in &file.xrefs {
+            let symbol = remember(&mut pool, &symbols, &xref.target)?;
+            referenced.insert(symbol.clone());
+            if let Declaration::Callback(callback) = &xref.target {
+                for scope in &document.scopes {
+                    if let Declaration::Function(function) = &scope.declaration {
+                        if scope.span.contains(xref.source)
+                            && function.key.fqn.name == callback.key.name
+                            && Some(function.key.fqn.arity) == callback.key.arity
+                        {
+                            pool.get_mut(&scope.symbol)
+                                .context("missing behaviour implementation")?
+                                .relationships
+                                .push(Relationship {
+                                    symbol: symbol.clone(),
+                                    is_implementation: true,
+                                    ..Default::default()
+                                });
+                        }
+                    }
+                }
+            }
+            if let Some(span) = document
+                .source
+                .identifier_span(xref.source, &xref.target, false)?
+            {
+                document.occurrence(
+                    span,
+                    &symbol,
+                    if matches!(xref.target, Declaration::Header(_)) {
+                        SymbolRole::Import as i32
+                    } else {
+                        0
+                    },
+                    syntax_kind(&xref.target, false),
+                    None,
+                    None,
+                )?;
+            }
+        }
+    }
+    for file in &facts.var_xrefs {
+        known_file(&facts, file.file)?;
+        let Some(path) = file_documents.get(&file.file) else {
+            continue;
+        };
+        let document = documents
+            .get_mut(path)
+            .context("missing variable document")?;
+        for xref in &file.xrefs {
+            ensure!(
+                !xref.target_name.is_empty(),
+                "ELP emitted an unnamed local variable"
+            );
+            let symbol = format!("local {}", xref.target_span_start);
+            let binding = document.source.variable_span(
+                Span {
+                    start: xref.target_span_start,
+                    length: u32::try_from(xref.target_name.len())?,
+                },
+                &xref.target_name,
+            )?;
+            let enclosing_symbol = document
+                .enclosing(binding)
+                .map(|scope| scope.symbol.clone())
+                .unwrap_or_default();
+            let information =
+                document
+                    .locals
+                    .entry(symbol.clone())
+                    .or_insert_with(|| SymbolInformation {
+                        symbol: symbol.clone(),
+                        display_name: xref.target_name.clone(),
+                        kind: Kind::Variable.into(),
+                        enclosing_symbol,
+                        ..Default::default()
+                    });
+            ensure!(
+                information.display_name == xref.target_name,
+                "ELP emitted conflicting local bindings at {} in {path}",
+                xref.target_span_start
+            );
+            document.occurrence(
+                binding,
+                &symbol,
+                SymbolRole::Definition as i32 | SymbolRole::WriteAccess as i32,
+                SyntaxKind::IdentifierLocal,
+                None,
+                None,
+            )?;
+            for source in &xref.sources {
+                let span = document.source.variable_span(*source, &xref.target_name)?;
+                if span != binding {
+                    document.occurrence(
+                        span,
+                        &symbol,
+                        SymbolRole::ReadAccess as i32,
+                        SyntaxKind::IdentifierLocal,
+                        None,
+                        None,
+                    )?;
+                }
+            }
+        }
+    }
+    let mut unscoped_types = 0;
+    for location in &facts.var_locations {
+        known_file(&facts, location.file)?;
+        let Some(path) = file_documents.get(&location.file) else {
+            continue;
+        };
+        let document = documents
+            .get_mut(path)
+            .context("missing typed variable document")?;
+        let variable = &location.var_.key;
+        let span = document
+            .source
+            .variable_span(location.span, &variable.name)?;
+        let symbol = document
+            .occurrences
+            .iter()
+            .find(|((start, length, symbol), _)| {
+                *start == span.start && *length == span.length && symbol.starts_with("local ")
+            })
+            .map(|((_, _, symbol), _)| symbol.clone());
+        if let Some(symbol) = symbol {
+            if let Some(type_text) = &variable.type_text {
+                let local = document
+                    .locals
+                    .get_mut(&symbol)
+                    .context("missing local metadata")?;
+                local
+                    .documentation
+                    .push(format!("```erlang\n{type_text}\n```"));
+            }
+        } else {
+            unscoped_types += 1;
+        }
+    }
+    if unscoped_types > 0 {
+        warnings.push(format!(
+            "{unscoped_types} variable type annotations lacked resolved scope facts and were omitted"
+        ));
+    }
+    for location in &facts.macro_usages {
+        known_file(&facts, location.file)?;
+        let Some(path) = file_documents.get(&location.file) else {
+            continue;
+        };
+        let usage = &location.usage.key;
+        let declaration = Declaration::Macro(Key {
+            key: Named {
+                name: usage.name.clone(),
+                module: usage.module.clone(),
+                app: usage.app.clone(),
+                arity: usage.arity,
+            },
+        });
+        let symbol = remember(&mut pool, &symbols, &declaration)?;
+        referenced.insert(symbol.clone());
+        let document = documents.get_mut(path).context("missing macro document")?;
+        if let Some(span) = document
+            .source
+            .identifier_span(location.span, &declaration, false)?
+        {
+            document.occurrence(
+                span,
+                &symbol,
+                0,
+                SyntaxKind::IdentifierMacro,
+                usage.expansion.clone(),
+                None,
+            )?;
+        }
+    }
+    for (symbol, texts) in signatures {
+        pool.get_mut(&symbol)
+            .context("signature has no declaration")?
+            .signature_documentation = Some(Signature {
+            language: "Erlang".into(),
+            text: texts.into_iter().collect::<Vec<_>>().join("\n\n"),
+            ..Default::default()
+        })
+        .into();
+    }
+    for information in pool.values_mut() {
+        normalize_information(information);
+    }
+    let defined: BTreeSet<_> = documents
+        .values()
+        .flat_map(|document| document.defined.iter().cloned())
+        .collect();
+    let external_symbols = referenced
+        .difference(&defined)
+        .map(|symbol| pool.get(symbol).cloned().context("missing external symbol"))
+        .collect::<Result<_>>()?;
+    let documents = documents
+        .into_values()
+        .map(|mut document| -> Result<_> {
+            let mut symbols = document
+                .defined
+                .iter()
+                .map(|symbol| pool.get(symbol).cloned().context("missing defined symbol"))
+                .collect::<Result<Vec<_>>>()?;
+            for local in document.locals.values_mut() {
+                normalize_information(local);
+            }
+            symbols.extend(document.locals.into_values());
+            symbols.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+            let occurrences = document
+                .occurrences
+                .into_values()
+                .map(|mut occurrence| {
+                    occurrence.override_documentation.sort();
+                    occurrence.override_documentation.dedup();
+                    occurrence
+                })
+                .collect();
+            Ok(Document {
+                language: "Erlang".into(),
+                relative_path: document.source.relative_path,
+                position_encoding: PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into(),
+                symbols,
+                occurrences,
+                ..Default::default()
+            })
+        })
+        .collect::<Result<_>>()?;
+    warnings.sort();
+    warnings.dedup();
+    Ok(IndexOutput {
+        index: Index {
+            metadata: Some(Metadata {
+                project_root: url::Url::from_directory_path(&root)
+                    .map_err(|()| anyhow::anyhow!("cannot form project root URI"))?
+                    .into(),
+                text_document_encoding: TextEncoding::UTF8.into(),
+                tool_info: Some(ToolInfo {
+                    name: "scip-erlang".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            documents,
+            external_symbols,
+            ..Default::default()
+        },
+        warnings,
+    })
+}
+
+fn normalize_information(information: &mut SymbolInformation) {
+    information.documentation.sort();
+    information.documentation.dedup();
+    information
+        .relationships
+        .sort_by(|left, right| left.symbol.cmp(&right.symbol));
+    information
+        .relationships
+        .dedup_by(|left, right| left == right);
+}
+
+pub fn write_atomic(index: &Index, output: &Path, root: &Path) -> Result<()> {
+    use protobuf::Message;
+
+    let root = root.canonicalize().context("cannot resolve project root")?;
+    let parent = output
+        .parent()
+        .context("output path has no parent directory")?;
+    let parent = parent
+        .canonicalize()
+        .context("output directory does not exist")?;
+    let filename = output.file_name().context("output path has no filename")?;
+    let destination = parent.join(filename);
+    let resolved = if destination.exists() {
+        destination
+            .canonicalize()
+            .context("cannot resolve output path")?
+    } else {
+        destination.clone()
+    };
+    ensure!(
+        !index
+            .documents
+            .iter()
+            .any(|document| root.join(&document.relative_path) == resolved),
+        "refusing to overwrite an indexed source file"
+    );
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(&parent).context("cannot create temporary output")?;
+    index
+        .write_to_writer(temporary.as_file_mut())
+        .context("cannot encode SCIP protobuf")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("cannot flush SCIP output")?;
+    temporary.persist(&destination).with_context(|| {
+        format!(
+            "cannot atomically replace SCIP index {}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}

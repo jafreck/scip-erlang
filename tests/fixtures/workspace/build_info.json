@@ -1,0 +1,22 @@
+{
+  "apps": [
+    {
+      "name": "alpha",
+      "dir": "apps/alpha",
+      "src_dirs": ["src"],
+      "include_dirs": ["include"]
+    },
+    {
+      "name": "beta",
+      "dir": "apps/beta",
+      "src_dirs": ["src"]
+    }
+  ],
+  "deps": [
+    {
+      "name": "example_dep",
+      "dir": "deps/example_dep",
+      "src_dirs": ["src"]
+    }
+  ]
+}

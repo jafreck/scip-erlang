@@ -1,0 +1,157 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+use protobuf::Message;
+use scip::types::Index;
+use scip_erlang::elp::validate_metrics;
+use serde_json::json;
+
+fn workspace() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace")
+}
+
+fn index_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scip-erlang"));
+    command
+        .arg("index")
+        .arg("--project")
+        .arg(workspace().join("build_info.json"));
+    command
+}
+
+#[test]
+fn cli_converts_a_saved_export_and_rejects_invalid_package_versions() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("a space.scip");
+    let status = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--output")
+        .arg(&output)
+        .arg("--application-version")
+        .arg("alpha=0.1.0")
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(index.documents.len(), 5);
+    let previous = std::fs::read(&output).unwrap();
+    for versions in [vec!["=invalid"], vec!["alpha="], vec!["alpha=1", "alpha=2"]] {
+        let mut command = index_command();
+        command
+            .arg("--from-glean")
+            .arg(workspace().join("glean.json"))
+            .arg("--output")
+            .arg(&output);
+        for version in versions {
+            command.arg("--application-version").arg(version);
+        }
+        assert!(!command.output().unwrap().status.success());
+        assert_eq!(std::fs::read(&output).unwrap(), previous);
+    }
+}
+
+#[test]
+fn missing_elp_is_an_explicit_failure_without_replacing_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("index.scip");
+    std::fs::write(&output, "previous index").unwrap();
+    let result = index_command()
+        .arg("--elp")
+        .arg(directory.path().join("missing-elp"))
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot execute"));
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "previous index");
+}
+
+#[test]
+fn rejects_partial_exports_even_when_elp_reports_success() {
+    let valid = json!({
+        "success": true, "files_errored": 0, "file_count": 1,
+        "output_bytes": 100, "error_message": null
+    });
+    assert!(validate_metrics(&serde_json::to_vec(&valid).unwrap(), 100).is_ok());
+    for change in [
+        json!({"files_errored": 1}),
+        json!({"success": false, "error_message": "indexing failed"}),
+        json!({"file_count": 0}),
+        json!({"output_bytes": 99}),
+    ] {
+        let mut metrics = valid.clone();
+        metrics
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        assert!(validate_metrics(&serde_json::to_vec(&metrics).unwrap(), 100).is_err());
+    }
+    assert!(validate_metrics(b"not metrics", 100).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn invokes_elp_without_a_shell_and_preserves_output_on_backend_partial_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("fake elp");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+destination=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--to" ]; then
+        shift
+        destination=$1
+    fi
+    shift
+done
+cp "$TEST_ELP_FACTS" "$destination"
+printf '%s\n' "$TEST_ELP_METRICS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = directory.path().join("index.scip");
+    let facts = workspace().join("glean.json");
+    for errors in [0, 1] {
+        let metrics = json!({
+            "success": true, "files_errored": errors, "file_count": 5,
+            "output_bytes": std::fs::metadata(&facts).unwrap().len(), "error_message": null
+        });
+        let result = index_command()
+            .arg("--elp")
+            .arg("./fake elp")
+            .arg("--output")
+            .arg(&output)
+            .current_dir(directory.path())
+            .env("TEST_ELP_FACTS", &facts)
+            .env("TEST_ELP_METRICS", metrics.to_string())
+            .output()
+            .unwrap();
+        if errors == 0 {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
+            assert_eq!(index.documents.len(), 5);
+            std::fs::write(&output, "known good index").unwrap();
+        } else {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete indexing"));
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                "known good index"
+            );
+        }
+    }
+}

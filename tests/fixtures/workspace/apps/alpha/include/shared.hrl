@@ -1,0 +1,7 @@
+-ifndef(SHARED_HRL).
+-define(SHARED_HRL, true).
+-define(VALUE, 7).
+-define(VALUE(), 9).
+-define(ADD(X), ((X) + ?VALUE)).
+-record(shared, {value = 0}).
+-endif.

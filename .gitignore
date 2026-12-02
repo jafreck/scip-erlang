@@ -1,0 +1,7 @@
+/target
+/index.scip
+*.scip
+erl_crash.dump
+.DS_Store
+_build/
+/tests/fixtures/workspace/rebar.lock
