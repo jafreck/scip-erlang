@@ -69,9 +69,17 @@ struct IndexArgs {
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 
-    /// Package version for an OTP application; repeat for multiple applications.
+    /// Package version for an OTP application; repeat for multiple applications (overrides auto-discovered versions).
     #[arg(long, value_name = "APP=VERSION", value_parser = application_version)]
     application_version: Vec<(String, String)>,
+
+    /// Default package version for Erlang/OTP standard applications (e.g. `27.3`).
+    #[arg(long, value_name = "VERSION")]
+    otp_version: Option<String>,
+
+    /// Disable automatic version discovery from `.app.src`, `.app`, and `rebar.lock`.
+    #[arg(long)]
+    no_auto_versions: bool,
 
     /// Name otherwise unknown owning applications; prefer configuring ELP correctly.
     #[arg(long)]
@@ -155,12 +163,24 @@ fn run(args: IndexArgs) -> Result<()> {
             .join(path),
         None => root.join("index.scip"),
     };
-    let mut versions = BTreeMap::new();
+    let mut versions = if args.no_auto_versions {
+        BTreeMap::new()
+    } else {
+        scip_erlang::versions::discover(&root)?.applications
+    };
+    let mut cli_versions = BTreeMap::new();
     for (application, version) in args.application_version {
         ensure!(
-            versions.insert(application.clone(), version).is_none(),
+            cli_versions
+                .insert(application.clone(), version.clone())
+                .is_none(),
             "duplicate --application-version for {application}"
         );
+        versions.insert(application, version);
+    }
+    if let Some(otp_version) = &args.otp_version {
+        validate_cli_component("--otp-version", otp_version)
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
     }
     if let Some(application) = &args.application_name {
         validate_cli_component("--application-name", application)
@@ -211,6 +231,7 @@ fn run(args: IndexArgs) -> Result<()> {
             root: root.clone(),
             symbols: SymbolOptions {
                 application_versions: versions,
+                otp_version: args.otp_version,
                 unknown_application: args.application_name,
             },
             exclude: args.exclude,

@@ -8,7 +8,7 @@ use scip::types::{
     SymbolInformation, SymbolRole, SyntaxKind, TextEncoding, ToolInfo,
 };
 
-use crate::glean::{Declaration, Facts, Key, Named, Span};
+use crate::glean::{Declaration, Facts, Key, Module, Named, RecordField, Span};
 use crate::source::Source;
 use crate::symbols::{SymbolOptions, Symbols, syntax_kind};
 
@@ -124,6 +124,111 @@ fn strip_erlang_code_fence(text: &str) -> Option<&str> {
         .or_else(|| rest.strip_prefix('\n'))?;
     let inner = rest.strip_suffix("```")?.trim();
     (!inner.is_empty() && !inner.contains("```")).then_some(inner)
+}
+
+fn unescape_erlang_string(inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let esc = chars.next()?;
+        let decoded = match esc {
+            'b' => '\u{8}',
+            'd' => '\u{7f}',
+            'e' => '\u{1b}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            's' => ' ',
+            't' => '\t',
+            'v' => '\u{b}',
+            '\\' | '"' | '\'' => esc,
+            '\n' => continue,
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+fn clean_doc_attribute(text: &str) -> String {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("-doc") else {
+        return trimmed.to_string();
+    };
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_whitespace() || ch == '(')
+    {
+        return trimmed.to_string();
+    }
+    let Some(body) = rest.trim().strip_suffix('.') else {
+        return trimmed.to_string();
+    };
+    let mut body = body.trim();
+    if let Some(inner) = body.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        body = inner.trim();
+    }
+    // OTP 27 triple-quoted -doc """...""".
+    if body.starts_with("\"\"\"") {
+        let open_quotes = body.bytes().take_while(|&b| b == b'"').count();
+        let after_open = &body[open_quotes..];
+        if let Some(after_nl) = after_open
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix("\r\n")
+            .or_else(|| {
+                after_open
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix('\n')
+            })
+        {
+            if let Some(before_close) = after_nl.strip_suffix(&"\"".repeat(open_quotes)) {
+                let indent = before_close
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('\r');
+                if indent.chars().all(|c| c == ' ' || c == '\t') {
+                    let content = before_close
+                        .strip_suffix(indent)
+                        .unwrap_or(before_close)
+                        .trim_end_matches(['\r', '\n']);
+                    let dedented: Vec<&str> = content
+                        .lines()
+                        .map(|line| {
+                            let line = line.strip_suffix('\r').unwrap_or(line);
+                            line.strip_prefix(indent).unwrap_or(line)
+                        })
+                        .collect();
+                    let joined = dedented.join("\n").trim().to_string();
+                    if !joined.is_empty() {
+                        return joined;
+                    }
+                }
+            }
+        }
+        return trimmed.to_string();
+    }
+    // Single-quoted-pair string literal -doc "...".
+    if let Some(inner) = body.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if let Some(unescaped) = unescape_erlang_string(inner) {
+            let cleaned = unescaped.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 fn glob_matches(pattern: &str, text: &str) -> bool {
@@ -348,6 +453,55 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 None,
                 Some(location.span),
             )?;
+            // Emit Definition occurrences on subsequent heads of multi-clause functions.
+            if let Declaration::Function(function) = &location.declaration {
+                if let Ok(clause_heads) = document
+                    .source
+                    .function_clause_head_spans(location.span, &function.key.fqn.name)
+                {
+                    for head in clause_heads {
+                        if head != span {
+                            document.occurrence(
+                                head,
+                                &symbol,
+                                SymbolRole::Definition as i32,
+                                syntax_kind(&location.declaration, true),
+                                None,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        // Synthesize record-field definitions for records defined in `.hrl` headers,
+        // where ELP omits `RecordFieldDeclaration` locations.
+        if path.ends_with(".hrl") {
+            if let Declaration::Record(record) = &location.declaration {
+                if let Ok(fields) = document.source.record_field_spans(location.span) {
+                    for (field_name, field_span) in fields {
+                        let field_decl = Declaration::RecordField(Key {
+                            key: RecordField {
+                                record_name: record.key.name.clone(),
+                                field_name,
+                                module: record.key.module.clone(),
+                                app: record.key.app.clone(),
+                            },
+                        });
+                        let field_symbol = remember(&mut pool, &symbols, &field_decl)?;
+                        if document.defined.insert(field_symbol.clone()) {
+                            document.occurrence(
+                                field_span,
+                                &field_symbol,
+                                SymbolRole::Definition as i32,
+                                syntax_kind(&field_decl, true),
+                                None,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
     }
     for comment in &facts.comments {
@@ -368,7 +522,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 pool.get_mut(&symbol)
                     .context("missing documented declaration")?
                     .documentation
-                    .push(text.trim().into());
+                    .push(clean_doc_attribute(text));
             }
         }
     }
@@ -428,6 +582,39 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                     None,
                     None,
                 )?;
+                // Emit a module reference on the qualifier in remote calls/types (e.g. `beta` in `beta:twice(X)`).
+                let remote_module = match &xref.target {
+                    Declaration::Function(f) => Some((&f.key.fqn.module, &f.key.app)),
+                    Declaration::Type(t) => Some((&t.key.module, &t.key.app)),
+                    _ => None,
+                };
+                if let Some((module_name, app_name)) = remote_module {
+                    if let Ok(Some(mod_span)) =
+                        document
+                            .source
+                            .remote_module_span(xref.source, module_name, &xref.target)
+                    {
+                        if mod_span != span {
+                            let mod_decl = Declaration::Module(Key {
+                                key: Module {
+                                    file: 0,
+                                    name: module_name.clone(),
+                                    app: app_name.clone(),
+                                },
+                            });
+                            let mod_symbol = remember(&mut pool, &symbols, &mod_decl)?;
+                            referenced.insert(mod_symbol.clone());
+                            document.occurrence(
+                                mod_span,
+                                &mod_symbol,
+                                0,
+                                SyntaxKind::IdentifierModule,
+                                None,
+                                None,
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }

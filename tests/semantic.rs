@@ -203,7 +203,7 @@ fn preserves_headers_macros_types_records_docs_deprecations_and_callbacks() {
     assert!(alpha.occurrences.iter().any(|occurrence| {
         occurrence.symbol.contains("ADD") && !occurrence.override_documentation.is_empty()
     }));
-    // Function signature is not duplicated as a fenced block in documentation, while -doc prose is preserved.
+    // Function signature is not duplicated as a fenced block in documentation, while -doc prose is cleaned.
     let run1 = alpha
         .symbols
         .iter()
@@ -224,7 +224,64 @@ fn preserves_headers_macros_types_records_docs_deprecations_and_callbacks() {
     assert!(
         run1.documentation
             .iter()
-            .any(|doc| doc.contains("Entry point delegating"))
+            .any(|doc| doc == "Entry point delegating across modules and dependencies."),
+        "expected cleaned -doc prose, got {:?}",
+        run1.documentation
+    );
+
+    // Header record fields are synthesized as definitions inside `.hrl` documents, not stranded in external_symbols.
+    assert!(header.symbols.iter().any(|symbol| {
+        symbol.symbol == "scip-erlang hex alpha 0.1.0 `shared.hrl`/records/shared#value."
+    }));
+    assert!(
+        !index
+            .external_symbols
+            .iter()
+            .any(|symbol| symbol.symbol.contains("records/shared#value."))
+    );
+    let beta_hrl = document(&index, "apps/beta/include/beta.hrl");
+    assert!(beta_hrl.symbols.iter().any(|symbol| {
+        symbol.symbol == "scip-erlang hex beta 0.2.0 `beta.hrl`/records/beta_box#item."
+    }));
+
+    // Multi-clause function `clauses/1` marks BOTH clause heads as Definition occurrences.
+    let clause_defs: Vec<_> = alpha
+        .occurrences
+        .iter()
+        .filter(|occ| {
+            occ.symbol == "scip-erlang hex alpha 0.1.0 alpha/clauses(1)."
+                && occ.symbol_roles & SymbolRole::Definition as i32 != 0
+        })
+        .collect();
+    assert_eq!(clause_defs.len(), 2);
+    assert!(!clause_defs[0].enclosing_range.is_empty());
+    assert!(clause_defs[1].enclosing_range.is_empty());
+
+    // Remote calls/types emit module qualifier references (`beta/`, `strange-module/`, `lists/`, `example_dep/`).
+    let beta_mod_refs: Vec<_> = alpha
+        .occurrences
+        .iter()
+        .filter(|occ| occ.symbol == "scip-erlang hex beta 0.2.0 beta/")
+        .collect();
+    assert_eq!(beta_mod_refs.len(), 4);
+    for occ in beta_mod_refs {
+        assert_eq!(occurrence_text(&alpha_text, &occ.range), "beta");
+    }
+    assert!(alpha.occurrences.iter().any(|occ| {
+        occ.symbol == "scip-erlang hex beta 0.2.0 strange-module/"
+            && occurrence_text(&alpha_text, &occ.range) == "'strange-module'"
+    }));
+    assert!(
+        index
+            .external_symbols
+            .iter()
+            .any(|sym| sym.symbol == "scip-erlang otp stdlib . lists/")
+    );
+    assert!(
+        index
+            .external_symbols
+            .iter()
+            .any(|sym| sym.symbol == "scip-erlang hex example_dep 1.2.3 example_dep/")
     );
 
     // Deprecation metadata on legacy/1.
@@ -972,6 +1029,101 @@ fn unknown_application_names_and_invalid_package_components_are_validated() {
     let parsed = parse_symbol(&information.symbol).unwrap();
     assert_eq!(parsed.package.as_ref().unwrap().name, "my app");
     assert_eq!(parsed.package.as_ref().unwrap().version, "1.0.0");
+}
+
+#[test]
+fn discovers_versions_from_app_src_and_rebar_lock_with_otp_version_support() {
+    use scip_erlang::versions::{discover, parse_app_file, parse_rebar_lock};
+
+    assert_eq!(
+        parse_app_file("{application, demo, [{vsn, \"1.2.3\"}, {applications, [stdlib]}]}."),
+        Some(("demo".into(), "1.2.3".into()))
+    );
+    assert_eq!(
+        parse_app_file("{application, dynamic, [{vsn, git}]}."),
+        None
+    );
+
+    let lock = r#"{"1.2.0",
+[{<<"cowlib">>,{pkg,<<"cowlib">>,<<"2.13.0">>},1},
+ {<<"custom_git">>,{git,"https://example.com/custom.git",{tag,"v0.9.1"}},0},
+ {<<"ref_git">>,{git,"https://example.com/ref.git",{ref,"abcdef1234"}},0}]}.
+"#;
+    let parsed_lock = parse_rebar_lock(lock);
+    assert_eq!(
+        parsed_lock.get("cowlib").map(String::as_str),
+        Some("2.13.0")
+    );
+    assert_eq!(
+        parsed_lock.get("custom_git").map(String::as_str),
+        Some("v0.9.1")
+    );
+    assert_eq!(
+        parsed_lock.get("ref_git").map(String::as_str),
+        Some("abcdef1234")
+    );
+
+    // Workspace discovery reads alpha=0.1.0 and beta=0.2.0 from their .app.src files.
+    let discovered = discover(&root()).unwrap();
+    assert_eq!(
+        discovered.applications.get("alpha").map(String::as_str),
+        Some("0.1.0")
+    );
+    assert_eq!(
+        discovered.applications.get("beta").map(String::as_str),
+        Some("0.2.0")
+    );
+
+    // otp_version populates OTP packages while preserving per-app overrides.
+    let mut opts = options();
+    opts.symbols.otp_version = Some("27.3".into());
+    let index = build(Facts::read(FACTS).unwrap(), &opts).unwrap().index;
+    assert!(
+        index
+            .external_symbols
+            .iter()
+            .any(|sym| sym.symbol == "scip-erlang otp stdlib 27.3 lists/reverse(1).")
+    );
+}
+
+#[test]
+fn parses_multi_clause_heads_and_record_fields_across_guards_cases_and_binaries() {
+    let code = concat!(
+        "-record(complex, {a = <<1, 2>>, b = {3, 4} :: {integer(), integer()}, 'c-field'}).\n",
+        "f(X) when X > 0; X < -5 ->\n",
+        "    case X of\n",
+        "        1 -> ok;\n",
+        "        _ -> f(0)\n",
+        "    end;\n",
+        "f(_) ->\n",
+        "    F = fun Step(0) -> 0; Step(N) -> Step(N - 1) end,\n",
+        "    F(1).\n"
+    );
+    let source = Source::new("complex.erl".into(), code.into()).unwrap();
+    let rec_end = code.find('\n').unwrap();
+    let fields = source
+        .record_field_spans(Span {
+            start: 0,
+            length: rec_end as u32,
+        })
+        .unwrap();
+    let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["a", "b", "c-field"]);
+
+    let fn_start = rec_end + 1;
+    let heads = source
+        .function_clause_head_spans(
+            Span {
+                start: fn_start as u32,
+                length: (code.len() - fn_start) as u32,
+            },
+            "f",
+        )
+        .unwrap();
+    assert_eq!(heads.len(), 2);
+    for head in heads {
+        assert_eq!(source.slice(head).unwrap(), "f");
+    }
 }
 
 #[cfg(unix)]
