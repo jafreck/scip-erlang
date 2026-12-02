@@ -249,3 +249,72 @@ printf '%s\n' "$TEST_ELP_METRICS"
         "known good index"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn timeout_aborts_hung_elp_and_strict_schema_flag_rejects_unknown_predicates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let hanging = directory.path().join("hang-elp");
+    std::fs::write(&hanging, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = directory.path().join("index.scip");
+    std::fs::write(&output, "existing").unwrap();
+
+    // --timeout 0 is rejected by clap.
+    let zero = index_command()
+        .arg("--elp")
+        .arg(&hanging)
+        .arg("--timeout")
+        .arg("0")
+        .output()
+        .unwrap();
+    assert!(!zero.status.success());
+
+    // --timeout 1 kills the hung process and preserves existing output.
+    let timed_out = index_command()
+        .arg("--elp")
+        .arg(&hanging)
+        .arg("--timeout")
+        .arg("1")
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!timed_out.status.success());
+    assert!(String::from_utf8_lossy(&timed_out.stderr).contains("timed out"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "existing");
+
+    // --strict-schema rejects unknown predicates while default mode succeeds with a warning.
+    let mut groups: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(workspace().join("glean.json")).unwrap()).unwrap();
+    groups.push(json!({"predicate": "erlang.UnknownFuture.9", "facts": []}));
+    let future_facts = directory.path().join("future.json");
+    std::fs::write(&future_facts, serde_json::to_vec(&groups).unwrap()).unwrap();
+
+    let lenient = index_command()
+        .arg("--from-glean")
+        .arg(&future_facts)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        lenient.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lenient.stderr)
+    );
+    assert!(String::from_utf8_lossy(&lenient.stderr).contains("erlang.UnknownFuture.9"));
+
+    let strict = index_command()
+        .arg("--from-glean")
+        .arg(&future_facts)
+        .arg("--strict-schema")
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("unsupported Glean predicate"));
+}
