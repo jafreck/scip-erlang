@@ -975,6 +975,16 @@ pub fn write_atomic(index: &Index, output: &Path, root: &Path) -> Result<()> {
         .as_file()
         .sync_all()
         .context("cannot flush SCIP output")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // NamedTempFile defaults to 0600; make the persisted index world-readable (0644)
+        // so artifacts produced inside containers or CI runners are readable by downstream steps.
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .context("cannot set SCIP output permissions")?;
+    }
     temporary.persist(&destination).with_context(|| {
         format!(
             "cannot atomically replace SCIP index {}",
