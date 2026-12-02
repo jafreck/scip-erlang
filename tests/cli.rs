@@ -348,4 +348,58 @@ fn timeout_aborts_hung_elp_and_strict_schema_flag_rejects_unknown_predicates() {
     );
     let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
     assert_eq!(index.documents.len(), 4);
+
+    // Auto-version discovery populates alpha=0.1.0 & beta=0.2.0, while --no-auto-versions disables it and --otp-version versions OTP libs.
+    let auto_out = directory.path().join("auto.scip");
+    let auto = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--otp-version")
+        .arg("27.3")
+        .arg("--output")
+        .arg(&auto_out)
+        .output()
+        .unwrap();
+    assert!(
+        auto.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto.stderr)
+    );
+    let auto_index = Index::parse_from_bytes(&std::fs::read(&auto_out).unwrap()).unwrap();
+    assert!(
+        auto_index
+            .documents
+            .iter()
+            .flat_map(|d| &d.symbols)
+            .any(|s| { s.symbol == "scip-erlang hex alpha 0.1.0 alpha/run(1)." })
+    );
+    assert!(
+        auto_index
+            .external_symbols
+            .iter()
+            .any(|s| { s.symbol == "scip-erlang otp stdlib 27.3 lists/reverse(1)." })
+    );
+
+    let no_auto_out = directory.path().join("no-auto.scip");
+    let no_auto = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--no-auto-versions")
+        .arg("--output")
+        .arg(&no_auto_out)
+        .output()
+        .unwrap();
+    assert!(
+        no_auto.status.success(),
+        "{}",
+        String::from_utf8_lossy(&no_auto.stderr)
+    );
+    let no_auto_index = Index::parse_from_bytes(&std::fs::read(&no_auto_out).unwrap()).unwrap();
+    assert!(
+        no_auto_index
+            .documents
+            .iter()
+            .flat_map(|d| &d.symbols)
+            .any(|s| s.symbol == "scip-erlang hex alpha . alpha/run(1).")
+    );
 }

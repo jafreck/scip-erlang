@@ -11,6 +11,7 @@ use crate::glean::{AppType, Declaration};
 #[derive(Debug, Default)]
 pub struct SymbolOptions {
     pub application_versions: BTreeMap<String, String>,
+    pub otp_version: Option<String>,
     pub unknown_application: Option<String>,
 }
 
@@ -137,12 +138,19 @@ impl Symbols<'_> {
                 Kind::Module
             }
         };
-        let manager = if self.apps.get(declaration.app()) == Some(&AppType::Otp) {
-            "otp"
-        } else {
-            "hex"
-        };
-        let version = match self.options.application_versions.get(app) {
+        let is_otp = self.apps.get(declaration.app()) == Some(&AppType::Otp);
+        let manager = if is_otp { "otp" } else { "hex" };
+        let resolved_version = self
+            .options
+            .application_versions
+            .get(app)
+            .map(String::as_str)
+            .or_else(|| {
+                is_otp
+                    .then_some(self.options.otp_version.as_deref())
+                    .flatten()
+            });
+        let version = match resolved_version {
             Some(version) => {
                 validate_package_component("application version", version)?;
                 version.replace(' ', "  ")

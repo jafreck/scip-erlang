@@ -140,6 +140,174 @@ impl Source {
         self.named_span(span, name, None, false)
     }
 
+    /// Locate the module qualifier token in a remote reference (e.g. `beta` in `beta:twice(X)`
+    /// or `beta:tagged(T)`), returning `None` for local/unqualified calls.
+    pub fn remote_module_span(
+        &self,
+        span: Span,
+        module: &str,
+        declaration: &Declaration,
+    ) -> Result<Option<Span>> {
+        let text = self.slice(span)?;
+        let tokens = tokens(text)?;
+        let name = declaration.name();
+        let target_index = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| token.name.as_deref() == Some(name) || token.raw == name)
+            .find(|(index, _)| {
+                let next = tokens.get(index + 1).map(|token| token.raw);
+                matches!(next, Some("(" | "/") | None)
+            })
+            .map(|(index, _)| index);
+        let Some(target_idx) = target_index else {
+            return Ok(None);
+        };
+        if target_idx >= 2 && tokens[target_idx - 1].raw == ":" {
+            let mod_token = &tokens[target_idx - 2];
+            if mod_token.name.as_deref() == Some(module) || mod_token.raw == module {
+                return Ok(Some(Span {
+                    start: span.start + mod_token.start as u32,
+                    length: mod_token.raw.len() as u32,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Extract `(field_name, field_name_span)` pairs from a `-record(Name, { ... }).` declaration.
+    pub fn record_field_spans(&self, record_decl_span: Span) -> Result<Vec<(String, Span)>> {
+        let text = self.slice(record_decl_span)?;
+        let tokens = tokens(text)?;
+        let Some(open_brace) = tokens.iter().position(|token| token.raw == "{") else {
+            return Ok(Vec::new());
+        };
+        let mut fields = Vec::new();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 1usize;
+        let mut binary_depth = 0usize;
+        let mut expect_field = true;
+        let mut i = open_brace + 1;
+        while i < tokens.len() && brace_depth > 0 {
+            let raw = tokens[i].raw;
+            match raw {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                "<" if tokens.get(i + 1).is_some_and(|t| t.raw == "<") => {
+                    binary_depth += 1;
+                    i += 1;
+                }
+                ">" if binary_depth > 0 && tokens.get(i + 1).is_some_and(|t| t.raw == ">") => {
+                    binary_depth = binary_depth.saturating_sub(1);
+                    i += 1;
+                }
+                "," if paren_depth == 0
+                    && bracket_depth == 0
+                    && brace_depth == 1
+                    && binary_depth == 0 =>
+                {
+                    expect_field = true;
+                }
+                _ if expect_field
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && brace_depth == 1
+                    && binary_depth == 0 =>
+                {
+                    if let Some(field_name) = &tokens[i].name {
+                        fields.push((
+                            field_name.clone(),
+                            Span {
+                                start: record_decl_span.start + tokens[i].start as u32,
+                                length: tokens[i].raw.len() as u32,
+                            },
+                        ));
+                    }
+                    expect_field = false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(fields)
+    }
+
+    /// Locate the identifier spans of every clause head in a (possibly multi-clause) function.
+    pub fn function_clause_head_spans(&self, fn_span: Span, name: &str) -> Result<Vec<Span>> {
+        let text = self.slice(fn_span)?;
+        let tokens = tokens(text)?;
+        let mut heads = Vec::new();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut block_depth = 0usize;
+        let mut expect_head = true;
+        let mut in_body = false;
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            let at_top =
+                paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && block_depth == 0;
+            if expect_head && at_top {
+                if (tok.name.as_deref() == Some(name) || tok.raw == name)
+                    && tokens.get(i + 1).is_some_and(|next| next.raw == "(")
+                {
+                    heads.push(Span {
+                        start: fn_span.start + tok.start as u32,
+                        length: tok.raw.len() as u32,
+                    });
+                }
+                expect_head = false;
+            }
+            match tok.raw {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                "case" | "if" | "receive" | "try" | "begin" => block_depth += 1,
+                "fun" => {
+                    let next = tokens.get(i + 1);
+                    let after_next = tokens.get(i + 2);
+                    let opens_block = match (next, after_next) {
+                        (Some(t), _) if t.raw == "(" => true,
+                        (Some(t), Some(t2))
+                            if t2.raw == "("
+                                && t.raw
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_uppercase() || c == '_') =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if opens_block {
+                        block_depth += 1;
+                    }
+                }
+                "end" => block_depth = block_depth.saturating_sub(1),
+                "-" if at_top && tokens.get(i + 1).is_some_and(|next| next.raw == ">") => {
+                    in_body = true;
+                    i += 1;
+                }
+                ";" if at_top && in_body => {
+                    expect_head = true;
+                    in_body = false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(heads)
+    }
+
     fn named_span(
         &self,
         span: Span,
