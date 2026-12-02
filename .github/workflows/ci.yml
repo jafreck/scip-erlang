@@ -102,3 +102,26 @@ jobs:
           "$BIN" index --project "$CORPUS/cowlib/build_info.json" --strict-spans --otp-version 27.3 --output "$CORPUS/cowlib-2.scip"
           cmp "$CORPUS/cowlib-1.scip" "$CORPUS/cowlib-2.scip"
           scip print --json "$CORPUS/cowlib-1.scip" | jq -e '([.documents[] | (.occurrences | group_by(.range) | map(select(length > 1))) | select(length > 0)] | length) == 0'
+
+  docker:
+    name: Docker image smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bundled scip-erlang + ELP + OTP 27 + Rebar3 image
+        run: docker build -t scip-erlang:ci .
+      - name: Index workspace inside container and verify determinism
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/docker-out"
+          mkdir -p "$OUT"
+          docker run --rm \
+            -v "$PWD/tests/fixtures/workspace:/workspace:ro" \
+            -v "$OUT:/out" \
+            scip-erlang:ci index --project /workspace/build_info.json --strict-spans --otp-version 27.3 --output /out/run1.scip
+          docker run --rm \
+            -v "$PWD/tests/fixtures/workspace:/workspace:ro" \
+            -v "$OUT:/out" \
+            scip-erlang:ci index --project /workspace/build_info.json --strict-spans --otp-version 27.3 --output /out/run2.scip
+          cmp "$OUT/run1.scip" "$OUT/run2.scip"
