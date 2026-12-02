@@ -45,8 +45,13 @@ impl Source {
             .to_str()
             .context("SCIP document paths must be valid UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read UTF-8 source {}", path.display()))?;
+        let raw_bytes = std::fs::read(&path)
+            .with_context(|| format!("cannot read source {}", path.display()))?;
+        let text = match String::from_utf8(raw_bytes) {
+            Ok(utf8) => utf8,
+            // Match ELP's ISO-8859-1 fallback so Latin-1 Erlang files retain exact byte offsets.
+            Err(err) => err.into_bytes().into_iter().map(char::from).collect(),
+        };
         let source = Self::new(relative_path, text)?;
         let mut lengths: Vec<u32> = source
             .text
@@ -325,6 +330,62 @@ fn consume_char_literal(chars: &mut std::iter::Peekable<std::str::CharIndices<'_
     }
 }
 
+fn consume_sigil(
+    text: &str,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Result<bool> {
+    // EEP-66 (OTP 27): ~[bBsS] followed by """...""" or a single paired/symmetric delimiter.
+    let mut lookahead = chars.clone();
+    let verbatim = match lookahead.peek().copied() {
+        Some((_, 'B' | 'S')) => {
+            lookahead.next();
+            true
+        }
+        Some((_, 'b' | 's')) => {
+            lookahead.next();
+            false
+        }
+        _ => false,
+    };
+    let Some((_, open)) = lookahead.next() else {
+        return Ok(false);
+    };
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '/' | '|' | '\'' | '"' | '`' | '#' => open,
+        _ => return Ok(false),
+    };
+    *chars = lookahead;
+    if open == '"' {
+        let mut quote_run = 1;
+        while chars.peek().is_some_and(|&(_, next)| next == '"') {
+            chars.next();
+            quote_run += 1;
+        }
+        if quote_run >= 3 {
+            consume_triple_quoted_string(text, chars, quote_run)?;
+            return Ok(true);
+        }
+        if quote_run == 2 {
+            return Ok(true);
+        }
+    }
+    let mut closed = false;
+    while let Some((_, next)) = chars.next() {
+        if !verbatim && next == '\\' {
+            chars.next();
+        } else if next == close {
+            closed = true;
+            break;
+        }
+    }
+    ensure!(closed, "unterminated Erlang sigil literal");
+    Ok(true)
+}
+
 fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
     let mut result = Vec::new();
     let mut chars = text.char_indices().peekable();
@@ -336,6 +397,9 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
             while chars.peek().is_some_and(|(_, next)| *next != '\n') {
                 chars.next();
             }
+            continue;
+        }
+        if ch == '~' && consume_sigil(text, &mut chars)? {
             continue;
         }
         if ch == '"' {

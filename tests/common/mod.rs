@@ -51,7 +51,11 @@ pub fn assert_index_integrity(index: &Index, root: &Path) {
             doc.position_encoding.enum_value().unwrap(),
             PositionEncoding::UTF8CodeUnitOffsetFromLineStart
         );
-        let text = std::fs::read_to_string(root.join(&doc.relative_path)).unwrap();
+        let raw = std::fs::read(root.join(&doc.relative_path)).unwrap();
+        let text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => err.into_bytes().into_iter().map(char::from).collect(),
+        };
         let local: BTreeSet<_> = doc.symbols.iter().map(|symbol| &symbol.symbol).collect();
         for information in &doc.symbols {
             assert_eq!(

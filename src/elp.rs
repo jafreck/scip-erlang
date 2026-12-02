@@ -16,6 +16,7 @@ pub struct ExportOptions {
     pub erl: Option<PathBuf>,
     pub escript: Option<PathBuf>,
     pub timeout: Option<Duration>,
+    pub allow_partial: bool,
     pub read: ReadOptions,
 }
 
@@ -126,30 +127,59 @@ pub fn export_with_options(
             )
         })?
         .len();
-    validate_metrics(&stdout, actual_bytes)?;
-    Facts::read_with_options(
+    let metric_warnings =
+        validate_metrics_with_options(&stdout, actual_bytes, options.allow_partial)?;
+    let mut facts = Facts::read_with_options(
         File::open(&destination).context("cannot open ELP export")?,
         options.read,
-    )
+    )?;
+    facts.warnings.extend(metric_warnings);
+    Ok(facts)
 }
 
 pub fn validate_metrics(stdout: &[u8], actual_bytes: u64) -> Result<()> {
+    validate_metrics_with_options(stdout, actual_bytes, false)?;
+    Ok(())
+}
+
+pub fn validate_metrics_with_options(
+    stdout: &[u8],
+    actual_bytes: u64,
+    allow_partial: bool,
+) -> Result<Vec<String>> {
     let metrics: Metrics = serde_json::from_slice(stdout)
         .context("ELP did not emit compatible indexing metrics; use the documented ELP release")?;
     ensure!(
-        metrics.success && metrics.files_errored == 0,
-        "ELP reported incomplete indexing ({} errored files): {}; no SCIP index was written",
+        metrics.success,
+        "ELP reported indexing failure ({} errored files): {}; no SCIP index was written",
         metrics.files_errored,
         metrics
             .error_message
             .as_deref()
             .unwrap_or("see ELP diagnostics")
     );
+    let mut warnings = Vec::new();
+    if metrics.files_errored > 0 {
+        ensure!(
+            allow_partial,
+            "ELP reported incomplete indexing ({} errored files): {}; no SCIP index was written \
+             (pass --allow-partial to emit a partial index)",
+            metrics.files_errored,
+            metrics
+                .error_message
+                .as_deref()
+                .unwrap_or("see ELP diagnostics")
+        );
+        warnings.push(format!(
+            "ELP reported {} errored file(s); proceeding because --allow-partial was set",
+            metrics.files_errored
+        ));
+    }
     ensure!(metrics.file_count > 0, "ELP indexed no files");
     ensure!(
         actual_bytes > 0 && metrics.output_bytes == actual_bytes,
         "ELP export is incomplete: expected {} bytes, found {actual_bytes}",
         metrics.output_bytes
     );
-    Ok(())
+    Ok(warnings)
 }

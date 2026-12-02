@@ -3,7 +3,7 @@ use std::process::Command;
 
 use protobuf::Message;
 use scip::types::Index;
-use scip_erlang::elp::validate_metrics;
+use scip_erlang::elp::{validate_metrics, validate_metrics_with_options};
 use serde_json::json;
 
 fn workspace() -> PathBuf {
@@ -147,6 +147,19 @@ fn rejects_partial_exports_even_when_elp_reports_success() {
         assert!(validate_metrics(&serde_json::to_vec(&metrics).unwrap(), 100).is_err());
     }
     assert!(validate_metrics(b"not metrics", 100).is_err());
+
+    // allow_partial permits files_errored > 0 with a warning, while still rejecting success=false.
+    let mut partial = valid.clone();
+    partial["files_errored"] = json!(2);
+    let warnings =
+        validate_metrics_with_options(&serde_json::to_vec(&partial).unwrap(), 100, true).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("--allow-partial")));
+
+    let mut failed = valid;
+    failed["success"] = json!(false);
+    assert!(
+        validate_metrics_with_options(&serde_json::to_vec(&failed).unwrap(), 100, true).is_err()
+    );
 }
 
 #[cfg(unix)]
@@ -317,4 +330,22 @@ fn timeout_aborts_hung_elp_and_strict_schema_flag_rejects_unknown_predicates() {
         .unwrap();
     assert!(!strict.status.success());
     assert!(String::from_utf8_lossy(&strict.stderr).contains("unsupported Glean predicate"));
+
+    // --exclude drops matching documents from the output index.
+    let excluded = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--exclude")
+        .arg("apps/beta/")
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        excluded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&excluded.stderr)
+    );
+    let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(index.documents.len(), 4);
 }
