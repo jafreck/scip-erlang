@@ -12,10 +12,14 @@ use crate::glean::{Declaration, Facts, Key, Named, Span};
 use crate::source::Source;
 use crate::symbols::{SymbolOptions, Symbols, syntax_kind};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct IndexOptions {
     pub root: PathBuf,
     pub symbols: SymbolOptions,
+    /// Relative path prefixes or glob patterns (`*`, `**`, `?`) to omit from indexed documents.
+    pub exclude: Vec<String>,
+    /// Fail instead of warning and falling back when identifier span narrowing cannot locate a token.
+    pub strict_spans: bool,
 }
 
 pub struct IndexOutput {
@@ -122,6 +126,97 @@ fn strip_erlang_code_fence(text: &str) -> Option<&str> {
     (!inner.is_empty() && !inner.contains("```")).then_some(inner)
 }
 
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char], memo: &mut BTreeMap<(usize, usize), bool>) -> bool {
+        if let Some(&cached) = memo.get(&(p.len(), t.len())) {
+            return cached;
+        }
+        let matched = match p {
+            [] => t.is_empty(),
+            ['*', '*', '/', rest @ ..] => {
+                rec(rest, t, memo) || (!t.is_empty() && rec(p, &t[1..], memo))
+            }
+            ['*', '*', rest @ ..] => rec(rest, t, memo) || (!t.is_empty() && rec(p, &t[1..], memo)),
+            ['*', rest @ ..] => {
+                rec(rest, t, memo) || (!t.is_empty() && t[0] != '/' && rec(p, &t[1..], memo))
+            }
+            ['?', rest @ ..] => !t.is_empty() && t[0] != '/' && rec(rest, &t[1..], memo),
+            [c, rest @ ..] => !t.is_empty() && t[0] == *c && rec(rest, &t[1..], memo),
+        };
+        memo.insert((p.len(), t.len()), matched);
+        matched
+    }
+    let mut memo = BTreeMap::new();
+    rec(&pat, &txt, &mut memo)
+}
+
+pub fn is_excluded(relative_path: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|raw| {
+        let normalized = raw.replace('\\', "/");
+        let pattern = normalized.trim_start_matches("./");
+        if pattern.is_empty() {
+            return false;
+        }
+        if pattern.contains('*') || pattern.contains('?') {
+            glob_matches(pattern, relative_path)
+        } else if let Some(prefix) = pattern.strip_suffix('/') {
+            relative_path.starts_with(pattern) || relative_path.contains(&format!("/{prefix}/"))
+        } else {
+            relative_path == pattern || relative_path.starts_with(&format!("{pattern}/"))
+        }
+    })
+}
+
+fn narrow_span(
+    source: &Source,
+    span: Span,
+    declaration: &Declaration,
+    definition: bool,
+    strict: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Span>> {
+    match source.identifier_span(span, declaration, definition) {
+        Ok(narrowed) => Ok(narrowed),
+        Err(err) if !strict => {
+            // Still require the raw ELP span to be a valid, non-empty UTF-8 slice.
+            source.slice(span)?;
+            if span.length == 0 {
+                return Ok(None);
+            }
+            warnings.push(format!(
+                "{err}; falling back to raw ELP span in {}",
+                source.relative_path
+            ));
+            Ok(Some(span))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn narrow_var_span(
+    source: &Source,
+    span: Span,
+    name: &str,
+    strict: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Span> {
+    match source.variable_span(span, name) {
+        Ok(narrowed) => Ok(narrowed),
+        Err(err) if !strict => {
+            source.slice(span)?;
+            ensure!(span.length > 0, "{err}");
+            warnings.push(format!(
+                "{err}; falling back to raw ELP span in {}",
+                source.relative_path
+            ));
+            Ok(span)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn is_outside_root(path: &Path, root: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -165,6 +260,9 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
     for (file, lines) in &facts.lines {
         let path = known_file(&facts, *file)?;
         if let Some(source) = Source::load(&root, path, lines)? {
+            if is_excluded(&source.relative_path, &options.exclude) {
+                continue;
+            }
             file_documents.insert(*file, source.relative_path.clone());
             documents
                 .entry(source.relative_path.clone())
@@ -234,11 +332,14 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 span: location.span,
             });
         }
-        if let Some(span) =
-            document
-                .source
-                .identifier_span(location.span, &location.declaration, true)?
-        {
+        if let Some(span) = narrow_span(
+            &document.source,
+            location.span,
+            &location.declaration,
+            true,
+            options.strict_spans,
+            &mut warnings,
+        )? {
             document.occurrence(
                 span,
                 &symbol,
@@ -307,10 +408,14 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
             if implemented_callback {
                 continue;
             }
-            if let Some(span) = document
-                .source
-                .identifier_span(xref.source, &xref.target, false)?
-            {
+            if let Some(span) = narrow_span(
+                &document.source,
+                xref.source,
+                &xref.target,
+                false,
+                options.strict_spans,
+                &mut warnings,
+            )? {
                 document.occurrence(
                     span,
                     &symbol,
@@ -341,12 +446,15 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 "ELP emitted an unnamed local variable"
             );
             let symbol = format!("local {}", xref.target_span_start);
-            let binding = document.source.variable_span(
+            let binding = narrow_var_span(
+                &document.source,
                 Span {
                     start: xref.target_span_start,
                     length: u32::try_from(xref.target_name.len())?,
                 },
                 &xref.target_name,
+                options.strict_spans,
+                &mut warnings,
             )?;
             local_bindings.insert((path.clone(), symbol.clone()), binding);
             let enclosing_symbol = document
@@ -378,7 +486,13 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 None,
             )?;
             for source in &xref.sources {
-                let span = document.source.variable_span(*source, &xref.target_name)?;
+                let span = narrow_var_span(
+                    &document.source,
+                    *source,
+                    &xref.target_name,
+                    options.strict_spans,
+                    &mut warnings,
+                )?;
                 if span != binding {
                     document.occurrence(
                         span,
@@ -403,9 +517,13 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
             .get_mut(path)
             .context("missing typed variable document")?;
         let variable = &location.var_.key;
-        let span = document
-            .source
-            .variable_span(location.span, &variable.name)?;
+        let span = narrow_var_span(
+            &document.source,
+            location.span,
+            &variable.name,
+            options.strict_spans,
+            &mut warnings,
+        )?;
         let symbol = document
             .occurrences
             .iter()
@@ -490,10 +608,14 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
         let symbol = remember(&mut pool, &symbols, &declaration)?;
         referenced.insert(symbol.clone());
         let document = documents.get_mut(path).context("missing macro document")?;
-        if let Some(span) = document
-            .source
-            .identifier_span(location.span, &declaration, false)?
-        {
+        if let Some(span) = narrow_span(
+            &document.source,
+            location.span,
+            &declaration,
+            false,
+            options.strict_spans,
+            &mut warnings,
+        )? {
             document.occurrence(
                 span,
                 &symbol,

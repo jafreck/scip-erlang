@@ -57,6 +57,18 @@ struct IndexArgs {
     #[arg(long)]
     strict_schema: bool,
 
+    /// Fail instead of falling back to raw ELP spans when identifier narrowing cannot locate a token.
+    #[arg(long)]
+    strict_spans: bool,
+
+    /// Proceed with a warning when ELP reports per-file indexing errors instead of aborting.
+    #[arg(long, conflicts_with = "from_glean")]
+    allow_partial: bool,
+
+    /// Exclude relative paths or glob patterns (e.g. `test/`, `**/*_SUITE.erl`); repeatable.
+    #[arg(long, value_name = "PATTERN")]
+    exclude: Vec<String>,
+
     /// Package version for an OTP application; repeat for multiple applications.
     #[arg(long, value_name = "APP=VERSION", value_parser = application_version)]
     application_version: Vec<(String, String)>,
@@ -184,6 +196,7 @@ fn run(args: IndexArgs) -> Result<()> {
                     erl,
                     escript,
                     timeout: args.timeout,
+                    allow_partial: args.allow_partial,
                     read: read_options,
                 },
             )?
@@ -200,6 +213,8 @@ fn run(args: IndexArgs) -> Result<()> {
                 application_versions: versions,
                 unknown_application: args.application_name,
             },
+            exclude: args.exclude,
+            strict_spans: args.strict_spans,
         },
     )?;
     write_atomic(&result.index, &output, &root)?;

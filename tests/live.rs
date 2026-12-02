@@ -281,3 +281,58 @@ handle_cast(_Message, State) ->
     // Single-document index with external OTP behaviour relationships passes `scip lint` cleanly.
     verify_with_scip_cli(&default_output, 1, true);
 }
+
+#[test]
+#[ignore = "requires ELP and a matching Erlang/OTP installation"]
+fn live_latin1_and_otp27_sigils_index_cleanly_and_deterministically() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("resilient");
+    std::fs::create_dir_all(project_root.join("src")).unwrap();
+    std::fs::write(
+        project_root.join("build_info.json"),
+        r#"{
+  "apps": [
+    {
+      "name": "resilient",
+      "dir": ".",
+      "src_dirs": ["src"]
+    }
+  ],
+  "deps": []
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join("src/latin_mod.erl"),
+        b"%% coding: latin-1\n%% caf\xe9 au lait\n-module(latin_mod).\n-export([greet/1]).\n\ngreet(Name) ->\n    {<<\"caf\xe9\">>, Name}.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join("src/sigil_mod.erl"),
+        concat!(
+            "-module(sigil_mod).\n",
+            "-export([demo/0]).\n",
+            "-record(box, {item}).\n\n",
+            "demo() ->\n",
+            "    A = ~s/slash \\/ #box/,\n",
+            "    B = ~S(verbatim #box \"quote),\n",
+            "    C = ~B\"\"\"\n",
+            "        #box inside triple sigil\n",
+            "        \"\"\",\n",
+            "    {A, B, C, #box{item = ok}}.\n",
+        ),
+    )
+    .unwrap();
+
+    let out1 = temp.path().join("r1.scip");
+    let out2 = temp.path().join("r2.scip");
+    let b1 = run_live_index(&project_root.join("build_info.json"), &out1, &[]);
+    let b2 = run_live_index(&project_root.join("build_info.json"), &out2, &[]);
+    assert_eq!(b1, b2);
+
+    let index = Index::parse_from_bytes(&b1).unwrap();
+    assert_index_integrity(&index, &project_root);
+    assert_eq!(index.documents.len(), 2);
+    verify_with_scip_cli(&out1, 2, true);
+}

@@ -8,7 +8,7 @@ use protobuf::Message;
 use scip::symbol::parse_symbol;
 use scip::types::{Document, Index, SymbolRole};
 use scip_erlang::glean::{Declaration, Facts, FileLines, ReadOptions, Span};
-use scip_erlang::index::{IndexOptions, build, write_atomic};
+use scip_erlang::index::{IndexOptions, build, is_excluded, write_atomic};
 use scip_erlang::source::Source;
 use scip_erlang::symbols::SymbolOptions;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ fn options() -> IndexOptions {
             .into(),
             ..Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -629,9 +630,16 @@ fn handles_crlf_missing_final_newlines_and_escaped_atom_names() {
 }
 
 #[test]
-fn lexer_handles_triple_quoted_strings_base_literals_and_char_escapes() {
-    // Base-16 literal 16#ff must not look like a record `#ff`, and triple-quoted strings/char escapes must not confuse tokenizing.
-    let code = "f() -> \"\"\"\n  #ff ?M\n  \"\"\", 16#ff + $\\x{61} + $\\^a + $\\' + #ff.ff.";
+fn lexer_handles_triple_quoted_strings_sigils_base_literals_and_char_escapes() {
+    // Triple-quoted strings, OTP 27 sigils, base-16 literals, and char escapes must not confuse tokenizing.
+    let code = concat!(
+        "f() -> \"\"\"\n  #ff ?M\n  \"\"\", ",
+        "~s/escaped \\/ #ff/, ",
+        "~S(verbatim #ff \"unclosed), ",
+        "~b{#ff}, ~s[#ff], ~s<#ff>, ~s|#ff|, ",
+        "~B\"\"\"\n  #ff\n  \"\"\", ",
+        "16#ff + $\\x{61} + $\\^a + $\\' + #ff.ff."
+    );
     let source = Source::new("example.erl".into(), code.into()).unwrap();
     let full = Span {
         start: 0,
@@ -656,6 +664,136 @@ fn lexer_handles_triple_quoted_strings_base_literals_and_char_escapes() {
         .unwrap()
         .unwrap();
     assert_eq!(field_span.start as usize, code.rfind(".ff").unwrap() + 1);
+}
+
+#[test]
+fn transcodes_latin1_sources_matching_elp_decoded_byte_offsets() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("lat.erl"),
+        b"%% coding: latin-1\n%% caf\xe9\n-module(lat).\n",
+    )
+    .unwrap();
+    // ELP decodes Latin-1 into UTF-8, so `%% caf\xe9\n` has 9 UTF-8 bytes.
+    let metadata = FileLines {
+        file: 1,
+        lengths: vec![19, 9, 14],
+        ends_in_newline: true,
+    };
+    let source = Source::load(&root, "lat.erl", &metadata).unwrap().unwrap();
+    assert!(source.text.contains("café"));
+    let module_decl: Declaration = serde_json::from_value(json!({
+        "module_": {"key": {"file": 1, "name": "lat", "app": "lat"}}
+    }))
+    .unwrap();
+    let span = source
+        .identifier_span(
+            Span {
+                start: 28,
+                length: 13,
+            },
+            &module_decl,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.slice(span).unwrap(), "lat");
+    assert_eq!(source.range(span).unwrap(), vec![2, 8, 11]);
+}
+
+#[test]
+fn span_narrowing_falls_back_with_warning_unless_strict_spans_is_enabled() {
+    let mut facts = Facts::read(FACTS).unwrap();
+    // Point a function xref at a valid UTF-8 span that does not contain the target function name.
+    let alpha_xrefs = facts
+        .xrefs
+        .iter_mut()
+        .find(|x| facts.files.get(&x.file).map(String::as_str) == Some(ALPHA))
+        .unwrap();
+    let target_xref = alpha_xrefs
+        .xrefs
+        .iter_mut()
+        .find(|x| matches!(&x.target, Declaration::Function(f) if f.key.fqn.name == "twice"))
+        .unwrap();
+    // Bytes 0..7 in alpha.erl are "-module" (valid UTF-8, does not contain "twice").
+    target_xref.source = Span {
+        start: 0,
+        length: 7,
+    };
+
+    let mut strict_opts = options();
+    strict_opts.strict_spans = true;
+    assert!(build(Facts::read(FACTS).unwrap(), &strict_opts).is_ok());
+
+    let lenient = build(facts, &options()).unwrap();
+    assert!(
+        lenient
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("falling back to raw ELP span"))
+    );
+
+    // Re-create mutated facts to verify strict_spans fails.
+    let mut strict_facts = Facts::read(FACTS).unwrap();
+    let alpha_xrefs = strict_facts
+        .xrefs
+        .iter_mut()
+        .find(|x| strict_facts.files.get(&x.file).map(String::as_str) == Some(ALPHA))
+        .unwrap();
+    let target_xref = alpha_xrefs
+        .xrefs
+        .iter_mut()
+        .find(|x| matches!(&x.target, Declaration::Function(f) if f.key.fqn.name == "twice"))
+        .unwrap();
+    target_xref.source = Span {
+        start: 0,
+        length: 7,
+    };
+    assert!(
+        build(strict_facts, &strict_opts)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cannot locate identifier")
+    );
+}
+
+#[test]
+fn excludes_matching_paths_and_promotes_referenced_symbols_to_external() {
+    assert!(is_excluded(
+        "apps/beta/src/beta.erl",
+        &["apps/beta/".into()]
+    ));
+    assert!(is_excluded(
+        "apps/alpha/src/alpha_server.erl",
+        &["**/*_server.erl".into()]
+    ));
+    assert!(!is_excluded(
+        "apps/alpha/src/alpha.erl",
+        &["apps/beta/".into(), "**/*_server.erl".into()]
+    ));
+
+    let mut opts = options();
+    opts.exclude = vec!["apps/beta/".into(), "**/*_server.erl".into()];
+    let output = build(Facts::read(FACTS).unwrap(), &opts).unwrap();
+    assert_index_integrity(&output.index, &root());
+    assert!(
+        !output
+            .index
+            .documents
+            .iter()
+            .any(|doc| doc.relative_path.starts_with("apps/beta/")
+                || doc.relative_path.ends_with("_server.erl"))
+    );
+    // References from alpha.erl into excluded beta.erl must appear in external_symbols.
+    assert!(
+        output
+            .index
+            .external_symbols
+            .iter()
+            .any(|sym| sym.symbol == "scip-erlang hex beta 0.2.0 beta/twice(1).")
+    );
 }
 
 #[test]
