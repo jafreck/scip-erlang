@@ -18,6 +18,7 @@ pub struct DiscoveredVersions {
 /// 2. Dependency `.app` / `.app.src` files (under `deps/` or `_build/`)
 /// 3. First-party `.app.src` / `.app` files
 pub fn discover(root: &Path) -> Result<DiscoveredVersions> {
+    let root = root.canonicalize()?;
     let mut lock_versions = BTreeMap::new();
     let mut dep_versions = BTreeMap::new();
     let mut app_versions = BTreeMap::new();
@@ -32,7 +33,7 @@ pub fn discover(root: &Path) -> Result<DiscoveredVersions> {
     }
 
     let mut files = Vec::new();
-    collect_app_files(root, root, &mut files);
+    collect_app_files(&root, &root, &mut files);
     files.sort();
 
     for path in files {
@@ -46,7 +47,7 @@ pub fn discover(root: &Path) -> Result<DiscoveredVersions> {
         let Some((name, version)) = parse_app_file(&text) else {
             continue;
         };
-        let Ok(rel) = path.strip_prefix(root) else {
+        let Ok(rel) = path.strip_prefix(&root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -95,7 +96,7 @@ fn collect_app_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
         } else if name.ends_with(".app.src") || name.ends_with(".app") {
             if let Ok(canonical) = path.canonicalize() {
                 if canonical.starts_with(root) {
-                    out.push(path);
+                    out.push(canonical);
                 }
             }
         }
