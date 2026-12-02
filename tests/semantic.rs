@@ -1,9 +1,12 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use common::{assert_index_integrity, occurrence_text};
 use protobuf::Message;
-use scip::symbol::{format_symbol, parse_symbol};
-use scip::types::{Document, Index, PositionEncoding, SymbolRole};
+use scip::symbol::parse_symbol;
+use scip::types::{Document, Index, SymbolRole};
 use scip_erlang::glean::{Declaration, Facts, FileLines, Span};
 use scip_erlang::index::{IndexOptions, build, write_atomic};
 use scip_erlang::source::Source;
@@ -12,6 +15,8 @@ use serde_json::{Value, json};
 
 const FACTS: &[u8] = include_bytes!("fixtures/workspace/glean.json");
 const ALPHA: &str = "apps/alpha/src/alpha.erl";
+const ALPHA_SERVER: &str = "apps/alpha/src/alpha_server.erl";
+const BETA: &str = "apps/beta/src/beta.erl";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace")
@@ -46,75 +51,11 @@ fn document<'a>(index: &'a Index, path: &str) -> &'a Document {
         .unwrap()
 }
 
-fn occurrence_text<'a>(text: &'a str, range: &[i32]) -> &'a str {
-    let offsets: Vec<_> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
-        .collect();
-    let (end_line, end_column) = match range {
-        [start_line, _, end_column] => (*start_line, *end_column),
-        [_, _, end_line, end_column] => (*end_line, *end_column),
-        _ => panic!("malformed SCIP range {range:?}"),
-    };
-    let start = offsets[range[0] as usize] + range[1] as usize;
-    let end = offsets[end_line as usize] + end_column as usize;
-    assert!(end > start, "empty or reversed occurrence range");
-    &text[start..end]
-}
-
-fn assert_integrity(index: &Index) {
-    let external: BTreeSet<_> = index.external_symbols.iter().map(|x| &x.symbol).collect();
-    let global: BTreeSet<_> = index
-        .documents
-        .iter()
-        .flat_map(|doc| &doc.symbols)
-        .filter(|symbol| !symbol.symbol.starts_with("local "))
-        .map(|symbol| &symbol.symbol)
-        .collect();
-    assert!(external.is_disjoint(&global));
-    for doc in &index.documents {
-        assert_eq!(
-            doc.position_encoding.enum_value().unwrap(),
-            PositionEncoding::UTF8CodeUnitOffsetFromLineStart
-        );
-        let text = std::fs::read_to_string(root().join(&doc.relative_path)).unwrap();
-        let local: BTreeSet<_> = doc.symbols.iter().map(|symbol| &symbol.symbol).collect();
-        for information in &doc.symbols {
-            assert_eq!(
-                format_symbol(parse_symbol(&information.symbol).unwrap()),
-                information.symbol
-            );
-            for relationship in &information.relationships {
-                assert!(
-                    global.contains(&relationship.symbol)
-                        || external.contains(&relationship.symbol)
-                        || local.contains(&relationship.symbol),
-                    "unresolved relationship to {}",
-                    relationship.symbol
-                );
-            }
-        }
-        for occurrence in &doc.occurrences {
-            assert!(
-                local.contains(&occurrence.symbol)
-                    || global.contains(&occurrence.symbol)
-                    || external.contains(&occurrence.symbol),
-                "unresolved occurrence {}",
-                occurrence.symbol
-            );
-            assert_eq!(
-                format_symbol(parse_symbol(&occurrence.symbol).unwrap()),
-                occurrence.symbol
-            );
-            occurrence_text(&text, &occurrence.range);
-        }
-    }
-}
-
 #[test]
 fn indexes_real_elp_facts_with_cross_application_and_dependency_identities() {
     let index = fixture();
-    assert_integrity(&index);
-    assert_eq!(index.documents.len(), 5);
+    assert_index_integrity(&index, &root());
+    assert_eq!(index.documents.len(), 7);
     assert!(
         !index
             .documents
@@ -135,10 +76,16 @@ fn indexes_real_elp_facts_with_cross_application_and_dependency_identities() {
             "scip-erlang hex alpha 0.1.0 alpha/run(2).",
         ])
     );
+    // Cross-app call (beta:twice/1) and -import(beta, [wrap/1]) call.
     assert!(alpha.occurrences.iter().any(|occurrence| {
         occurrence.symbol == "scip-erlang hex beta 0.2.0 beta/twice(1)."
             && occurrence.symbol_roles & SymbolRole::Definition as i32 == 0
     }));
+    assert!(alpha.occurrences.iter().any(|occurrence| {
+        occurrence.symbol == "scip-erlang hex beta 0.2.0 beta/wrap(1)."
+            && occurrence.symbol_roles & SymbolRole::Definition as i32 == 0
+    }));
+    // Third-party dependency and OTP stdlib symbols are external.
     assert!(index.external_symbols.iter().any(|symbol| {
         symbol.symbol == "scip-erlang hex example_dep 1.2.3 example_dep/decorate(1)."
     }));
@@ -151,7 +98,7 @@ fn indexes_real_elp_facts_with_cross_application_and_dependency_identities() {
 }
 
 #[test]
-fn emits_precise_utf8_ranges_quoted_atoms_and_function_enclosing_ranges() {
+fn emits_precise_utf8_ranges_quoted_atoms_and_definition_only_enclosing_ranges() {
     let index = fixture();
     let alpha = document(&index, ALPHA);
     let text = std::fs::read_to_string(root().join(ALPHA)).unwrap();
@@ -168,11 +115,18 @@ fn emits_precise_utf8_ranges_quoted_atoms_and_function_enclosing_ranges() {
         expected_column,
         line[..expected_column].encode_utf16().count()
     );
-    assert!(!quoted.enclosing_range.is_empty());
+    // References must NOT carry an enclosing_range; only definitions do.
+    assert!(quoted.enclosing_range.is_empty());
     for occurrence in &alpha.occurrences {
-        if occurrence.symbol.contains("alpha/run(")
-            && occurrence.symbol_roles & SymbolRole::Definition as i32 != 0
-        {
+        let is_def = occurrence.symbol_roles & SymbolRole::Definition as i32 != 0;
+        if !is_def {
+            assert!(
+                occurrence.enclosing_range.is_empty(),
+                "reference {} should not carry enclosing_range",
+                occurrence.symbol
+            );
+        }
+        if occurrence.symbol.contains("alpha/run(") && is_def {
             assert_eq!(occurrence_text(&text, &occurrence.range), "run");
             assert!(occurrence_text(&text, &occurrence.enclosing_range).contains("->"));
         }
@@ -180,7 +134,7 @@ fn emits_precise_utf8_ranges_quoted_atoms_and_function_enclosing_ranges() {
 }
 
 #[test]
-fn preserves_headers_macro_overloads_types_records_and_callback_implementations() {
+fn preserves_headers_macros_types_records_docs_deprecations_and_callbacks() {
     let index = fixture();
     let header = document(&index, "apps/alpha/include/shared.hrl");
     let macro_symbols: BTreeSet<_> = header
@@ -200,14 +154,92 @@ fn preserves_headers_macro_overloads_types_records_and_callback_implementations(
             .iter()
             .any(|symbol| symbol.ends_with("/`VALUE/0`!"))
     );
+    // Header record gets its signature promoted from DeclarationComment without duplicating in documentation.
+    let shared_record = header
+        .symbols
+        .iter()
+        .find(|symbol| symbol.symbol.ends_with("`shared.hrl`/records/shared#"))
+        .unwrap();
+    assert!(
+        shared_record
+            .signature_documentation
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("-record(shared,")
+    );
+    assert!(shared_record.documentation.is_empty());
+
     let alpha = document(&index, ALPHA);
-    assert!(alpha.occurrences.iter().any(|occurrence| {
-        occurrence.symbol_roles & SymbolRole::Import as i32 != 0
-            && occurrence.symbol.contains("headers/")
-    }));
+    let alpha_text = std::fs::read_to_string(root().join(ALPHA)).unwrap();
+    // Both -include and -include_lib narrow to their quoted path string literal.
+    let imports: BTreeSet<_> = alpha
+        .occurrences
+        .iter()
+        .filter(|occurrence| occurrence.symbol_roles & SymbolRole::Import as i32 != 0)
+        .map(|occurrence| {
+            (
+                occurrence.symbol.as_str(),
+                occurrence_text(&alpha_text, &occurrence.range),
+            )
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        BTreeSet::from([
+            (
+                "scip-erlang hex alpha 0.1.0 headers/`shared.hrl`:",
+                "\"shared.hrl\""
+            ),
+            (
+                "scip-erlang hex beta 0.2.0 headers/`beta.hrl`:",
+                "\"beta/include/beta.hrl\""
+            ),
+        ])
+    );
+
+    // Macro expansion override_documentation.
     assert!(alpha.occurrences.iter().any(|occurrence| {
         occurrence.symbol.contains("ADD") && !occurrence.override_documentation.is_empty()
     }));
+    // Function signature is not duplicated as a fenced block in documentation, while -doc prose is preserved.
+    let run1 = alpha
+        .symbols
+        .iter()
+        .find(|symbol| symbol.symbol.ends_with("alpha/run(1)."))
+        .unwrap();
+    assert_eq!(
+        run1.signature_documentation.as_ref().unwrap().text,
+        "-spec run(integer()) -> state()."
+    );
+    assert!(
+        !run1
+            .documentation
+            .iter()
+            .any(|doc| doc.contains("```erlang")),
+        "signature should not be duplicated in documentation: {:?}",
+        run1.documentation
+    );
+    assert!(
+        run1.documentation
+            .iter()
+            .any(|doc| doc.contains("Entry point delegating"))
+    );
+
+    // Deprecation metadata on legacy/1.
+    let legacy = alpha
+        .symbols
+        .iter()
+        .find(|symbol| symbol.symbol.ends_with("alpha/legacy(1)."))
+        .unwrap();
+    assert!(
+        legacy
+            .documentation
+            .iter()
+            .any(|doc| doc.contains("Deprecated: use run/1"))
+    );
+
+    // Local & remote types and opaque types.
     assert!(alpha.symbols.iter().any(|symbol| {
         symbol.symbol.ends_with("/types/`state/0`#")
             && symbol
@@ -219,10 +251,39 @@ fn preserves_headers_macro_overloads_types_records_and_callback_implementations(
     }));
     assert!(
         alpha
-            .symbols
+            .occurrences
             .iter()
-            .any(|symbol| { symbol.symbol.ends_with("/records/local#value.") })
+            .any(|occurrence| occurrence.symbol
+                == "scip-erlang hex beta 0.2.0 beta/types/`tagged/1`#")
     );
+    let beta = document(&index, BETA);
+    let secret = beta
+        .symbols
+        .iter()
+        .find(|symbol| symbol.symbol.ends_with("beta/types/`secret/0`#"))
+        .unwrap();
+    assert!(secret.documentation.iter().any(|doc| doc == "Opaque type."));
+    assert!(
+        beta.symbols
+            .iter()
+            .find(|symbol| symbol.symbol.ends_with("beta/"))
+            .unwrap()
+            .documentation
+            .iter()
+            .any(|doc| doc == "Beta helper module.")
+    );
+    // eqWAlizer-typed local variable in beta.erl gets signature_documentation.
+    let typed_local = beta
+        .symbols
+        .iter()
+        .find(|symbol| symbol.display_name == "Value" && symbol.symbol.starts_with("local "))
+        .unwrap();
+    assert_eq!(
+        typed_local.signature_documentation.as_ref().unwrap().text,
+        "Value :: integer()"
+    );
+
+    // Local behaviour callback relationship (with is_implementation + is_reference, no duplicate occurrence).
     let implementation = alpha
         .symbols
         .iter()
@@ -230,10 +291,54 @@ fn preserves_headers_macro_overloads_types_records_and_callback_implementations(
         .unwrap();
     assert!(implementation.relationships.iter().any(|relationship| {
         relationship.is_implementation
+            && relationship.is_reference
             && relationship
                 .symbol
                 .ends_with("alpha_behaviour/callbacks/handle(1).")
     }));
+    assert!(
+        !alpha.occurrences.iter().any(|occurrence| occurrence
+            .symbol
+            .ends_with("alpha_behaviour/callbacks/handle(1).")),
+        "callback implementation must not emit an overlapping occurrence"
+    );
+
+    // External OTP gen_server behaviour callback relationships.
+    let server = document(&index, ALPHA_SERVER);
+    let init = server
+        .symbols
+        .iter()
+        .find(|symbol| symbol.symbol.ends_with("alpha_server/init(1)."))
+        .unwrap();
+    assert!(init.relationships.iter().any(|relationship| {
+        relationship.is_implementation
+            && relationship.is_reference
+            && relationship.symbol == "scip-erlang otp stdlib . gen_server/callbacks/init(1)."
+    }));
+    assert!(index.external_symbols.iter().any(|symbol| {
+        symbol.symbol == "scip-erlang otp stdlib . gen_server/callbacks/init(1)."
+    }));
+
+    // Same-named function, record, and record field in `(same())#same.same` resolve distinctly.
+    let same_line = alpha_text
+        .lines()
+        .position(|line| line.contains("(same())#same.same"))
+        .unwrap() as i32;
+    let same_symbols: BTreeSet<_> = alpha
+        .occurrences
+        .iter()
+        .filter(|occurrence| occurrence.range[0] == same_line)
+        .filter(|occurrence| occurrence_text(&alpha_text, &occurrence.range) == "same")
+        .map(|occurrence| occurrence.symbol.as_str())
+        .collect();
+    assert_eq!(
+        same_symbols,
+        BTreeSet::from([
+            "scip-erlang hex alpha 0.1.0 alpha/same(0).",
+            "scip-erlang hex alpha 0.1.0 alpha/records/same#",
+            "scip-erlang hex alpha 0.1.0 alpha/records/same#same.",
+        ])
+    );
 }
 
 #[test]
@@ -273,6 +378,66 @@ fn keeps_shadowed_variables_scoped_and_marks_binding_and_read_occurrences() {
 }
 
 #[test]
+fn attaches_narrowed_local_types_to_override_documentation_deterministically() {
+    let mut facts = Facts::read(FACTS).unwrap();
+    // Mutate the read occurrence of Value in beta.erl to have a narrowed type.
+    let read_start = facts
+        .var_locations
+        .iter()
+        .filter(|loc| loc.var_.key.module == "beta" && loc.var_.key.name == "Value")
+        .map(|loc| loc.span.start)
+        .max()
+        .unwrap();
+    let read_loc = facts
+        .var_locations
+        .iter_mut()
+        .find(|loc| {
+            loc.var_.key.module == "beta"
+                && loc.var_.key.name == "Value"
+                && loc.span.start == read_start
+        })
+        .unwrap();
+    read_loc.var_.key.type_text = Some("Value :: pos_integer()".into());
+
+    let forward = build(facts, &options()).unwrap().index;
+    let beta = document(&forward, BETA);
+    let local = beta
+        .symbols
+        .iter()
+        .find(|symbol| symbol.display_name == "Value" && symbol.symbol.starts_with("local "))
+        .unwrap();
+    assert_eq!(
+        local.signature_documentation.as_ref().unwrap().text,
+        "Value :: integer()"
+    );
+    let narrowed = beta
+        .occurrences
+        .iter()
+        .find(|occ| {
+            occ.symbol == local.symbol && occ.symbol_roles & SymbolRole::ReadAccess as i32 != 0
+        })
+        .unwrap();
+    assert_eq!(
+        narrowed.override_documentation,
+        vec!["```erlang\nValue :: pos_integer()\n```"]
+    );
+
+    // Reversing var_locations produces the exact same bytes.
+    let mut reversed_facts = Facts::read(FACTS).unwrap();
+    for loc in &mut reversed_facts.var_locations {
+        if loc.span.start == read_start && loc.var_.key.module == "beta" {
+            loc.var_.key.type_text = Some("Value :: pos_integer()".into());
+        }
+    }
+    reversed_facts.var_locations.reverse();
+    let reversed = build(reversed_facts, &options()).unwrap().index;
+    assert_eq!(
+        reversed.write_to_bytes().unwrap(),
+        forward.write_to_bytes().unwrap()
+    );
+}
+
+#[test]
 fn output_is_independent_of_glean_fact_order() {
     let expected = fixture().write_to_bytes().unwrap();
     let mut groups: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
@@ -286,7 +451,7 @@ fn output_is_independent_of_glean_fact_order() {
 }
 
 #[test]
-fn rejects_unknown_schema_stale_sources_and_invalid_fact_offsets() {
+fn rejects_unknown_schema_conflicts_stale_sources_and_invalid_fact_offsets() {
     let mut groups: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
     groups.push(json!({"predicate": "erlang.NewThing.3", "facts": []}));
     let input = serde_json::to_vec(&groups).unwrap();
@@ -295,6 +460,45 @@ fn rejects_unknown_schema_stale_sources_and_invalid_fact_offsets() {
             .unwrap_err()
             .to_string()
             .contains("unsupported")
+    );
+
+    // Conflicting src.File path for the same id.
+    let mut bad_files: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
+    bad_files
+        .iter_mut()
+        .find(|g| g["predicate"] == "src.File")
+        .unwrap()["facts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": 1, "key": "conflict.erl"}));
+    assert!(
+        Facts::read(serde_json::to_vec(&bad_files).unwrap().as_slice())
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting paths")
+    );
+
+    // Unsupported AppType value.
+    let mut bad_app: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
+    bad_app
+        .iter_mut()
+        .find(|g| g["predicate"] == "erlang.AppInfo.2")
+        .unwrap()["facts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key": {"name": "weird", "type_": 99}}));
+    assert!(Facts::read(serde_json::to_vec(&bad_app).unwrap().as_slice()).is_err());
+
+    // Non-empty ErlangToThrift emits an explicit warning instead of silently dropping.
+    let mut with_thrift: Vec<Value> = serde_json::from_slice(FACTS).unwrap();
+    with_thrift.push(json!({"predicate": "erlang.ErlangToThrift.2", "facts": [{"key": {}}]}));
+    let thrift_facts = Facts::read(serde_json::to_vec(&with_thrift).unwrap().as_slice()).unwrap();
+    let thrift_out = build(thrift_facts, &options()).unwrap();
+    assert!(
+        thrift_out
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Erlang-to-Thrift"))
     );
 
     for corrupt_offset in [false, true] {
@@ -318,6 +522,19 @@ fn rejects_unknown_schema_stale_sources_and_invalid_fact_offsets() {
             .unwrap()
             .to_string()
             .contains("unknown file")
+    );
+}
+
+#[test]
+fn warns_when_var_locations_lack_resolved_scope_facts() {
+    let mut facts = Facts::read(FACTS).unwrap();
+    facts.var_xrefs.clear();
+    let output = build(facts, &options()).unwrap();
+    assert!(
+        output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lacked resolved scope facts"))
     );
 }
 
@@ -348,6 +565,36 @@ fn handles_crlf_missing_final_newlines_and_escaped_atom_names() {
 }
 
 #[test]
+fn lexer_handles_triple_quoted_strings_base_literals_and_char_escapes() {
+    // Base-16 literal 16#ff must not look like a record `#ff`, and triple-quoted strings/char escapes must not confuse tokenizing.
+    let code = "f() -> \"\"\"\n  #ff ?M\n  \"\"\", 16#ff + $\\x{61} + $\\^a + $\\' + #ff.ff.";
+    let source = Source::new("example.erl".into(), code.into()).unwrap();
+    let full = Span {
+        start: 0,
+        length: code.len() as u32,
+    };
+    let record_decl: Declaration = serde_json::from_value(json!({
+        "record_": {"key": {"name": "ff", "module": "example", "app": "example"}}
+    }))
+    .unwrap();
+    let rec_span = source
+        .identifier_span(full, &record_decl, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_span.start as usize, code.rfind("#ff.ff").unwrap() + 1);
+
+    let field_decl: Declaration = serde_json::from_value(json!({
+        "record_field": {"key": {"record_name": "ff", "field_name": "ff", "module": "example", "app": "example"}}
+    }))
+    .unwrap();
+    let field_span = source
+        .identifier_span(full, &field_decl, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(field_span.start as usize, code.rfind(".ff").unwrap() + 1);
+}
+
+#[test]
 fn rejects_missing_source_metadata_instead_of_silently_omitting_a_document() {
     let mut facts = Facts::read(FACTS).unwrap();
     let file = facts.locations[0].file;
@@ -362,7 +609,7 @@ fn rejects_missing_source_metadata_instead_of_silently_omitting_a_document() {
 }
 
 #[test]
-fn accepts_empty_sources_and_rejects_paths_escaping_the_root() {
+fn accepts_empty_sources_symlinked_roots_and_rejects_paths_escaping_the_root() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     std::fs::write(root.join("empty.erl"), "").unwrap();
@@ -385,6 +632,15 @@ fn accepts_empty_sources_and_rejects_paths_escaping_the_root() {
     );
     #[cfg(unix)]
     {
+        // Symlinked absolute path pointing inside root should resolve cleanly.
+        let alias = directory.path().join("alias_root");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(
+            Source::load(&root, alias.join("empty.erl").to_str().unwrap(), &metadata)
+                .unwrap()
+                .is_some()
+        );
+        // Symlink inside root pointing outside root must be excluded.
         std::os::unix::fs::symlink(outside.path(), root.join("escape.erl")).unwrap();
         assert!(
             Source::load(&root, "escape.erl", &metadata)
@@ -395,14 +651,17 @@ fn accepts_empty_sources_and_rejects_paths_escaping_the_root() {
 }
 
 #[test]
-fn chooses_field_names_without_confusing_same_named_records_or_values() {
-    let declaration: Declaration = serde_json::from_value(json!({
+fn chooses_field_and_record_names_without_confusing_same_named_entities() {
+    let field: Declaration = serde_json::from_value(json!({
         "record_field": {"key": {"record_name": "same", "field_name": "same", "module": "example", "app": "example"}}
     })).unwrap();
     for (text, expected) in [
         ("#same.same", 6),
         ("#same{same = same()}", 6),
         ("same = same()", 0),
+        ("same :: same:same()", 0),
+        ("(same())#same.same", 14),
+        ("same()#same.same", 12),
     ] {
         let source = Source::new("example.erl".into(), text.into()).unwrap();
         let selected = source
@@ -411,24 +670,46 @@ fn chooses_field_names_without_confusing_same_named_records_or_values() {
                     start: 0,
                     length: text.len() as u32,
                 },
-                &declaration,
+                &field,
                 false,
             )
             .unwrap()
             .unwrap();
-        assert_eq!(selected.start, expected);
+        assert_eq!(selected.start, expected, "text: {text}");
         assert_eq!(source.slice(selected).unwrap(), "same");
     }
+
+    let record: Declaration = serde_json::from_value(json!({
+        "record_": {"key": {"name": "same", "module": "example", "app": "example"}}
+    }))
+    .unwrap();
+    let text = "(same())#same.same";
+    let source = Source::new("example.erl".into(), text.into()).unwrap();
+    let selected = source
+        .identifier_span(
+            Span {
+                start: 0,
+                length: text.len() as u32,
+            },
+            &record,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.start, 9);
+    assert_eq!(source.slice(selected).unwrap(), "same");
 }
 
 #[test]
-fn refuses_to_overwrite_a_source_and_writes_decodable_protobuf_atomically() {
+fn refuses_to_overwrite_a_source_or_directory_and_writes_decodable_protobuf_atomically() {
     let index = fixture();
     let source = root().join(ALPHA);
     let original = std::fs::read(&source).unwrap();
     assert!(write_atomic(&index, &source, &root()).is_err());
     assert_eq!(std::fs::read(source).unwrap(), original);
     let directory = tempfile::tempdir().unwrap();
+    // Directory target must be rejected clearly.
+    assert!(write_atomic(&index, directory.path(), &root()).is_err());
     let output = directory.path().join("index.scip");
     std::fs::write(&output, "previous index").unwrap();
     write_atomic(&index, &output, &root()).unwrap();
@@ -437,7 +718,7 @@ fn refuses_to_overwrite_a_source_and_writes_decodable_protobuf_atomically() {
 }
 
 #[test]
-fn unknown_application_names_require_an_explicit_identity() {
+fn unknown_application_names_and_invalid_package_components_are_validated() {
     let declaration: Declaration = serde_json::from_value(json!({
         "func": {"key": {"fqn": {"module": "example", "name": "run", "arity": 0}, "app": "unknown"}}
     }))
@@ -452,22 +733,43 @@ fn unknown_application_names_require_an_explicit_identity() {
         .information(&declaration)
         .is_err()
     );
+    for invalid in [".", " leading", "trailing ", "bad\nname"] {
+        options.unknown_application = Some(invalid.into());
+        assert!(
+            scip_erlang::symbols::Symbols {
+                options: &options,
+                apps: &apps
+            }
+            .information(&declaration)
+            .is_err(),
+            "should reject invalid application name {invalid:?}"
+        );
+    }
     options.unknown_application = Some("my app".into());
+    options
+        .application_versions
+        .insert("my app".into(), ".".into());
+    assert!(
+        scip_erlang::symbols::Symbols {
+            options: &options,
+            apps: &apps
+        }
+        .information(&declaration)
+        .is_err(),
+        "should reject '.' as version"
+    );
+    options
+        .application_versions
+        .insert("my app".into(), "1.0.0".into());
     let information = scip_erlang::symbols::Symbols {
         options: &options,
         apps: &apps,
     }
     .information(&declaration)
     .unwrap();
-    assert_eq!(
-        parse_symbol(&information.symbol)
-            .unwrap()
-            .package
-            .as_ref()
-            .unwrap()
-            .name,
-        "my app"
-    );
+    let parsed = parse_symbol(&information.symbol).unwrap();
+    assert_eq!(parsed.package.as_ref().unwrap().name, "my app");
+    assert_eq!(parsed.package.as_ref().unwrap().version, "1.0.0");
 }
 
 #[cfg(unix)]

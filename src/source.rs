@@ -22,16 +22,22 @@ impl Source {
             path.display()
         );
         let path = if path.is_absolute() {
-            if !path.starts_with(root) {
-                return Ok(None);
+            match path.canonicalize() {
+                Ok(canonical) if canonical.starts_with(root) => canonical,
+                Ok(_) => return Ok(None),
+                Err(_) if !path.starts_with(root) => return Ok(None),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("cannot resolve indexed source {}", path.display())
+                    });
+                }
             }
-            path.to_owned()
         } else {
-            root.join(path)
+            let joined = root.join(path);
+            joined
+                .canonicalize()
+                .with_context(|| format!("cannot resolve indexed source {}", joined.display()))?
         };
-        let path = path
-            .canonicalize()
-            .with_context(|| format!("cannot resolve indexed source {}", path.display()))?;
         let Ok(relative) = path.strip_prefix(root) else {
             return Ok(None);
         };
@@ -107,7 +113,13 @@ impl Source {
     ) -> Result<Option<Span>> {
         if matches!(declaration, Declaration::Header(_)) {
             if !definition {
-                self.slice(span)?;
+                let text = self.slice(span)?;
+                if let Some((start, len)) = first_string_literal(text) {
+                    return Ok(Some(Span {
+                        start: span.start + start as u32,
+                        length: len as u32,
+                    }));
+                }
                 return Ok(Some(span));
             }
             return Ok(self.text.chars().next().map(|ch| Span {
@@ -159,6 +171,7 @@ impl Source {
             .filter(|(_, token)| token.name.as_deref() == Some(name) || token.raw == name)
             .collect();
         let found = candidates.iter().copied().find(|(index, _)| {
+            let prev = index.checked_sub(1).map(|i| tokens[i].raw);
             let next = tokens.get(index + 1).map(|token| token.raw);
             match declaration {
                 Some(
@@ -166,11 +179,26 @@ impl Source {
                 ) => {
                     matches!(next, Some("(" | "/") | None)
                 }
+                Some(Declaration::Record(_)) if !definition => prev == Some("#"),
+                Some(Declaration::Macro(_)) if !definition => prev == Some("?"),
                 Some(Declaration::RecordField(_)) if candidates.len() > 1 => {
-                    *index == 0 || matches!(tokens[index - 1].raw, "." | "{" | ",")
+                    if prev == Some(".") {
+                        !matches!(next, Some("("))
+                    } else {
+                        (*index == 0 || matches!(prev, Some("{" | ",")))
+                            && !matches!(next, Some("(" | ":"))
+                    }
                 }
                 _ => true,
             }
+        });
+        let found = found.or_else(|| {
+            matches!(
+                declaration,
+                Some(Declaration::Record(_) | Declaration::Macro(_))
+            )
+            .then(|| candidates.first().copied())
+            .flatten()
         });
         let (_, token) = found.with_context(|| {
             format!(
@@ -186,10 +214,115 @@ impl Source {
     }
 }
 
+fn first_string_literal(text: &str) -> Option<(usize, usize)> {
+    let mut chars = text.char_indices();
+    while let Some((start, ch)) = chars.next() {
+        if ch == '%' {
+            for (_, next) in chars.by_ref() {
+                if next == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '"' {
+            while let Some((index, next)) = chars.next() {
+                if next == '\\' {
+                    chars.next();
+                } else if next == '"' {
+                    return Some((start, index + 1 - start));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
 struct Token<'a> {
     start: usize,
     raw: &'a str,
     name: Option<String>,
+}
+
+fn consume_triple_quoted_string(
+    text: &str,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    open_quotes: usize,
+) -> Result<()> {
+    // EEP-64 (OTP 27): triple-quoted strings end on a line containing only
+    // horizontal whitespace followed by the exact opening quote count.
+    let mut at_line_indent = false;
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\n' {
+            at_line_indent = true;
+            continue;
+        }
+        if at_line_indent {
+            if ch == ' ' || ch == '\t' || ch == '\r' {
+                continue;
+            }
+            if ch == '"' {
+                let mut count = 1;
+                while chars.peek().is_some_and(|&(_, next)| next == '"') {
+                    chars.next();
+                    count += 1;
+                }
+                if count == open_quotes {
+                    return Ok(());
+                }
+            }
+            at_line_indent = false;
+        } else if ch == '"' && !text[index..].contains('\n') {
+            let mut count = 1;
+            while chars.peek().is_some_and(|&(_, next)| next == '"') {
+                chars.next();
+                count += 1;
+            }
+            if count == open_quotes {
+                return Ok(());
+            }
+        }
+    }
+    bail!("unterminated triple-quoted Erlang string")
+}
+
+fn consume_char_literal(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+    if let Some((_, '\\')) = chars.next() {
+        match chars.next().map(|(_, c)| c) {
+            Some('^') => {
+                chars.next();
+            }
+            Some('x') => {
+                if chars.peek().is_some_and(|&(_, c)| c == '{') {
+                    chars.next();
+                    for (_, c) in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..2 {
+                        if chars.peek().is_some_and(|&(_, c)| c.is_ascii_hexdigit()) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some('0'..='7') => {
+                for _ in 0..2 {
+                    if chars.peek().is_some_and(|&(_, c)| matches!(c, '0'..='7')) {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
@@ -205,7 +338,33 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '"' {
+            let mut quote_run = 1;
+            while chars.peek().is_some_and(|&(_, next)| next == '"') {
+                chars.next();
+                quote_run += 1;
+            }
+            if quote_run >= 3 {
+                consume_triple_quoted_string(text, &mut chars, quote_run)?;
+                continue;
+            }
+            if quote_run == 2 {
+                // Empty string literal "".
+                continue;
+            }
+            let mut closed = false;
+            while let Some((_, next)) = chars.next() {
+                if next == '\\' {
+                    chars.next();
+                } else if next == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            ensure!(closed, "unterminated quoted Erlang token");
+            continue;
+        }
+        if ch == '\'' {
             let mut closed = false;
             let mut end = start + 1;
             while let Some((index, next)) = chars.next() {
@@ -214,26 +373,102 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
                     if let Some((index, escaped)) = chars.next() {
                         end = index + escaped.len_utf8();
                     }
-                } else if next == ch {
+                } else if next == '\'' {
                     closed = true;
                     break;
                 }
             }
             ensure!(closed, "unterminated quoted Erlang token");
             let raw = &text[start..end];
-            if ch == '\'' {
-                result.push(Token {
-                    start,
-                    raw,
-                    name: Some(unquote_atom(raw)?),
-                });
-            }
+            result.push(Token {
+                start,
+                raw,
+                name: Some(unquote_atom(raw)?),
+            });
             continue;
         }
         if ch == '$' {
-            if chars.next().is_some_and(|(_, next)| next == '\\') {
-                chars.next();
+            consume_char_literal(&mut chars);
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut end = start + 1;
+            while let Some(&(index, next)) = chars.peek() {
+                if next.is_ascii_digit() || next == '_' {
+                    chars.next();
+                    end = index + 1;
+                } else {
+                    break;
+                }
             }
+            if chars.peek().is_some_and(|&(_, next)| next == '#') {
+                if let Some((index, _)) = chars.next() {
+                    end = index + 1;
+                }
+                while let Some(&(index, next)) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        chars.next();
+                        end = index + 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else if chars.peek().is_some_and(|&(_, next)| next == '.')
+                && text[end + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|after| after.is_ascii_digit())
+            {
+                if let Some((index, _)) = chars.next() {
+                    end = index + 1;
+                }
+                while let Some(&(index, next)) = chars.peek() {
+                    if next.is_ascii_digit() || next == '_' {
+                        chars.next();
+                        end = index + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if chars
+                    .peek()
+                    .is_some_and(|&(_, next)| matches!(next, 'e' | 'E'))
+                {
+                    if let Some((index, _)) = chars.next() {
+                        end = index + 1;
+                    }
+                    if chars
+                        .peek()
+                        .is_some_and(|&(_, next)| matches!(next, '+' | '-'))
+                    {
+                        if let Some((index, _)) = chars.next() {
+                            end = index + 1;
+                        }
+                    }
+                    while let Some(&(index, next)) = chars.peek() {
+                        if next.is_ascii_digit() || next == '_' {
+                            chars.next();
+                            end = index + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            result.push(Token {
+                start,
+                raw: &text[start..end],
+                name: None,
+            });
+            continue;
+        }
+        if ch == ':' && chars.peek().is_some_and(|&(_, next)| next == ':') {
+            let (index, _) = chars.next().unwrap();
+            result.push(Token {
+                start,
+                raw: &text[start..index + 1],
+                name: None,
+            });
             continue;
         }
         let identifier = ch.is_alphabetic() || ch == '_';

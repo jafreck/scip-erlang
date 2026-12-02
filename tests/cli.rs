@@ -38,9 +38,16 @@ fn cli_converts_a_saved_export_and_rejects_invalid_package_versions() {
         String::from_utf8_lossy(&status.stderr)
     );
     let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
-    assert_eq!(index.documents.len(), 5);
+    assert_eq!(index.documents.len(), 7);
     let previous = std::fs::read(&output).unwrap();
-    for versions in [vec!["=invalid"], vec!["alpha="], vec!["alpha=1", "alpha=2"]] {
+    for versions in [
+        vec!["=invalid"],
+        vec!["alpha="],
+        vec!["alpha=."],
+        vec!["alpha= 1.0.0"],
+        vec![".=1.0.0"],
+        vec!["alpha=1", "alpha=2"],
+    ] {
         let mut command = index_command();
         command
             .arg("--from-glean")
@@ -53,6 +60,53 @@ fn cli_converts_a_saved_export_and_rejects_invalid_package_versions() {
         assert!(!command.output().unwrap().status.success());
         assert_eq!(std::fs::read(&output).unwrap(), previous);
     }
+}
+
+#[test]
+fn cli_resolves_explicit_relative_output_against_cwd_and_refuses_input_overwrite() {
+    let directory = tempfile::tempdir().unwrap();
+    let status = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--output")
+        .arg("relative.scip")
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let written = directory.path().join("relative.scip");
+    assert!(written.exists());
+    let index = Index::parse_from_bytes(&std::fs::read(&written).unwrap()).unwrap();
+    assert_eq!(index.documents.len(), 7);
+
+    // Must refuse to overwrite --from-glean or --project manifest.
+    let overwrite_glean = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--output")
+        .arg(workspace().join("glean.json"))
+        .output()
+        .unwrap();
+    assert!(!overwrite_glean.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite_glean.stderr).contains("refusing to overwrite input")
+    );
+
+    let overwrite_manifest = index_command()
+        .arg("--from-glean")
+        .arg(workspace().join("glean.json"))
+        .arg("--output")
+        .arg(workspace().join("build_info.json"))
+        .output()
+        .unwrap();
+    assert!(!overwrite_manifest.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite_manifest.stderr).contains("refusing to overwrite input")
+    );
 }
 
 #[test]
@@ -97,14 +151,16 @@ fn rejects_partial_exports_even_when_elp_reports_success() {
 
 #[cfg(unix)]
 #[test]
-fn invokes_elp_without_a_shell_and_preserves_output_on_backend_partial_failure() {
+fn invokes_elp_without_a_shell_forwards_runtime_flags_and_preserves_output_on_failure() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("fake elp");
+    let captured_args = directory.path().join("captured.args");
     std::fs::write(
         &executable,
         r#"#!/bin/sh
+printf '%s\n' "$@" > "$TEST_ELP_ARGS"
 destination=
 while [ "$#" -gt 0 ]; do
     if [ "$1" = "--to" ]; then
@@ -113,6 +169,10 @@ while [ "$#" -gt 0 ]; do
     fi
     shift
 done
+if [ -n "$TEST_ELP_SKIP_WRITE" ]; then
+    printf '%s\n' "$TEST_ELP_METRICS"
+    exit 0
+fi
 cp "$TEST_ELP_FACTS" "$destination"
 printf '%s\n' "$TEST_ELP_METRICS"
 "#,
@@ -123,17 +183,22 @@ printf '%s\n' "$TEST_ELP_METRICS"
     let facts = workspace().join("glean.json");
     for errors in [0, 1] {
         let metrics = json!({
-            "success": true, "files_errored": errors, "file_count": 5,
+            "success": true, "files_errored": errors, "file_count": 7,
             "output_bytes": std::fs::metadata(&facts).unwrap().len(), "error_message": null
         });
         let result = index_command()
             .arg("--elp")
             .arg("./fake elp")
+            .arg("--erl")
+            .arg("/custom/bin/erl")
+            .arg("--escript")
+            .arg("/custom/bin/escript")
             .arg("--output")
             .arg(&output)
             .current_dir(directory.path())
             .env("TEST_ELP_FACTS", &facts)
             .env("TEST_ELP_METRICS", metrics.to_string())
+            .env("TEST_ELP_ARGS", &captured_args)
             .output()
             .unwrap();
         if errors == 0 {
@@ -142,8 +207,11 @@ printf '%s\n' "$TEST_ELP_METRICS"
                 "{}",
                 String::from_utf8_lossy(&result.stderr)
             );
+            let args = std::fs::read_to_string(&captured_args).unwrap();
+            assert!(args.contains("--erl\n/custom/bin/erl\n"), "{args}");
+            assert!(args.contains("--escript\n/custom/bin/escript\n"), "{args}");
             let index = Index::parse_from_bytes(&std::fs::read(&output).unwrap()).unwrap();
-            assert_eq!(index.documents.len(), 5);
+            assert_eq!(index.documents.len(), 7);
             std::fs::write(&output, "known good index").unwrap();
         } else {
             assert!(!result.status.success());
@@ -154,4 +222,30 @@ printf '%s\n' "$TEST_ELP_METRICS"
             );
         }
     }
+
+    // ELP exits 0 without writing the facts file -> explicit error, previous output preserved.
+    let metrics = json!({
+        "success": true, "files_errored": 0, "file_count": 7,
+        "output_bytes": 100, "error_message": null
+    });
+    let missing_export = index_command()
+        .arg("--elp")
+        .arg("./fake elp")
+        .arg("--output")
+        .arg(&output)
+        .current_dir(directory.path())
+        .env("TEST_ELP_FACTS", &facts)
+        .env("TEST_ELP_METRICS", metrics.to_string())
+        .env("TEST_ELP_ARGS", &captured_args)
+        .env("TEST_ELP_SKIP_WRITE", "1")
+        .output()
+        .unwrap();
+    assert!(!missing_export.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_export.stderr).contains("did not write expected export")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "known good index"
+    );
 }

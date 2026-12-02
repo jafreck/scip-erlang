@@ -1,0 +1,2 @@
+-define(BETA_TAG, beta_tag).
+-record(beta_box, {item}).

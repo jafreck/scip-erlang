@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use scip_erlang::elp::ExportOptions;
 use scip_erlang::glean::Facts;
 use scip_erlang::index::{IndexOptions, build, write_atomic};
 use scip_erlang::symbols::SymbolOptions;
@@ -27,13 +28,21 @@ struct IndexArgs {
     #[arg(long, default_value = ".")]
     project: PathBuf,
 
-    /// Output path, relative to the source root.
-    #[arg(short, long, default_value = "index.scip")]
-    output: PathBuf,
+    /// Output path (defaults to <project-root>/index.scip; relative paths resolve against the current directory).
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 
     /// ELP executable (tested with release 2026-11-30).
     #[arg(long, default_value = "elp")]
     elp: PathBuf,
+
+    /// Path to the `erl` executable forwarded to ELP.
+    #[arg(long, conflicts_with = "from_glean")]
+    erl: Option<PathBuf>,
+
+    /// Path to the `escript` executable forwarded to ELP.
+    #[arg(long, conflicts_with = "from_glean")]
+    escript: Option<PathBuf>,
 
     /// Convert a saved erlang.2 Glean export instead of invoking ELP.
     #[arg(long, conflicts_with = "elp")]
@@ -48,12 +57,40 @@ struct IndexArgs {
     application_name: Option<String>,
 }
 
+fn validate_cli_component(label: &str, value: &str) -> std::result::Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value != value.trim() {
+        return Err(format!(
+            "{label} must not have leading or trailing whitespace"
+        ));
+    }
+    if value == "." {
+        return Err(format!(
+            "{label} must not be '.' (reserved SCIP empty placeholder)"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(())
+}
+
 fn application_version(value: &str) -> std::result::Result<(String, String), String> {
     let (application, version) = value.split_once('=').ok_or("expected APP=VERSION")?;
-    if application.trim().is_empty() || version.trim().is_empty() {
-        return Err("application and version must both be nonempty".into());
-    }
+    validate_cli_component("application", application)?;
+    validate_cli_component("version", version)?;
     Ok((application.into(), version.into()))
+}
+
+fn resolve_executable(path: PathBuf, flag: &str) -> Result<PathBuf> {
+    if path.is_absolute() || path.components().count() == 1 {
+        Ok(path)
+    } else {
+        path.canonicalize()
+            .with_context(|| format!("cannot resolve relative {flag} executable"))
+    }
 }
 
 fn protect_input(output: &Path, input: &Path) -> Result<()> {
@@ -80,7 +117,13 @@ fn run(args: IndexArgs) -> Result<()> {
             .context("project manifest has no parent")?
             .to_owned()
     };
-    let output = root.join(args.output);
+    let output = match args.output {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => std::env::current_dir()
+            .context("cannot resolve current working directory")?
+            .join(path),
+        None => root.join("index.scip"),
+    };
     let mut versions = BTreeMap::new();
     for (application, version) in args.application_version {
         ensure!(
@@ -89,10 +132,8 @@ fn run(args: IndexArgs) -> Result<()> {
         );
     }
     if let Some(application) = &args.application_name {
-        ensure!(
-            !application.trim().is_empty(),
-            "--application-name must not be empty"
-        );
+        validate_cli_component("--application-name", application)
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
     }
     let facts = match args.from_glean {
         Some(path) => {
@@ -103,14 +144,21 @@ fn run(args: IndexArgs) -> Result<()> {
             )?
         }
         None => {
-            let executable = if args.elp.is_absolute() || args.elp.components().count() == 1 {
-                args.elp
-            } else {
-                args.elp
-                    .canonicalize()
-                    .context("cannot resolve relative --elp executable")?
-            };
-            scip_erlang::elp::export(&executable, &project, &root)?
+            let executable = resolve_executable(args.elp, "--elp")?;
+            let erl = args
+                .erl
+                .map(|path| resolve_executable(path, "--erl"))
+                .transpose()?;
+            let escript = args
+                .escript
+                .map(|path| resolve_executable(path, "--escript"))
+                .transpose()?;
+            scip_erlang::elp::export_with_options(
+                &executable,
+                &project,
+                &root,
+                &ExportOptions { erl, escript },
+            )?
         }
     };
     if project.is_file() {

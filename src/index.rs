@@ -23,6 +23,8 @@ pub struct IndexOutput {
     pub warnings: Vec<String>,
 }
 
+type LocalTypesBySpan = BTreeMap<(u32, u32), BTreeSet<String>>;
+
 struct Scope {
     declaration: Declaration,
     symbol: String,
@@ -57,7 +59,6 @@ impl IndexedDocument {
         ensure!(span.length > 0, "cannot emit an empty SCIP occurrence");
         let range = self.source.range(span)?;
         let enclosing_range = enclosing
-            .or_else(|| self.enclosing(span).map(|scope| scope.span))
             .map(|range| self.source.range(range))
             .transpose()?
             .unwrap_or_default();
@@ -102,11 +103,32 @@ fn remember(
 }
 
 fn add_signature(signatures: &mut BTreeMap<String, BTreeSet<String>>, symbol: &str, text: &str) {
-    if !text.trim().is_empty() {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
         signatures
             .entry(symbol.into())
             .or_default()
-            .insert(text.into());
+            .insert(trimmed.into());
+    }
+}
+
+fn strip_erlang_code_fence(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("```erlang")?;
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))?;
+    let inner = rest.strip_suffix("```")?.trim();
+    (!inner.is_empty() && !inner.contains("```")).then_some(inner)
+}
+
+fn is_outside_root(path: &Path, root: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    match path.canonicalize() {
+        Ok(canonical) => !canonical.starts_with(root),
+        Err(_) => !path.starts_with(root),
     }
 }
 
@@ -132,7 +154,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
     {
         let path = Path::new(known_file(&facts, file)?);
         ensure!(
-            (path.is_absolute() && !path.starts_with(&root)) || facts.lines.contains_key(&file),
+            is_outside_root(path, &root) || facts.lines.contains_key(&file),
             "missing src.FileLines for indexed source {}; ELP export may be incomplete",
             path.display()
         );
@@ -239,10 +261,14 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 .transpose()?,
         };
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-            pool.get_mut(&symbol)
-                .context("missing documented declaration")?
-                .documentation
-                .push(text.into());
+            if let Some(code) = strip_erlang_code_fence(text) {
+                add_signature(&mut signatures, &symbol, code);
+            } else {
+                pool.get_mut(&symbol)
+                    .context("missing documented declaration")?
+                    .documentation
+                    .push(text.trim().into());
+            }
         }
     }
     for file in &facts.xrefs {
@@ -256,6 +282,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
         for xref in &file.xrefs {
             let symbol = remember(&mut pool, &symbols, &xref.target)?;
             referenced.insert(symbol.clone());
+            let mut implemented_callback = false;
             if let Declaration::Callback(callback) = &xref.target {
                 for scope in &document.scopes {
                     if let Declaration::Function(function) = &scope.declaration {
@@ -268,12 +295,17 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                                 .relationships
                                 .push(Relationship {
                                     symbol: symbol.clone(),
+                                    is_reference: true,
                                     is_implementation: true,
                                     ..Default::default()
                                 });
+                            implemented_callback = true;
                         }
                     }
                 }
+            }
+            if implemented_callback {
+                continue;
             }
             if let Some(span) = document
                 .source
@@ -294,6 +326,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
             }
         }
     }
+    let mut local_bindings: BTreeMap<(String, String), Span> = BTreeMap::new();
     for file in &facts.var_xrefs {
         known_file(&facts, file.file)?;
         let Some(path) = file_documents.get(&file.file) else {
@@ -315,6 +348,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 },
                 &xref.target_name,
             )?;
+            local_bindings.insert((path.clone(), symbol.clone()), binding);
             let enclosing_symbol = document
                 .enclosing(binding)
                 .map(|scope| scope.symbol.clone())
@@ -359,6 +393,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
         }
     }
     let mut unscoped_types = 0;
+    let mut local_occurrence_types: BTreeMap<(String, String), LocalTypesBySpan> = BTreeMap::new();
     for location in &facts.var_locations {
         known_file(&facts, location.file)?;
         let Some(path) = file_documents.get(&location.file) else {
@@ -379,17 +414,58 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
             })
             .map(|((_, _, symbol), _)| symbol.clone());
         if let Some(symbol) = symbol {
-            if let Some(type_text) = &variable.type_text {
-                let local = document
-                    .locals
-                    .get_mut(&symbol)
-                    .context("missing local metadata")?;
-                local
-                    .documentation
-                    .push(format!("```erlang\n{type_text}\n```"));
+            if let Some(type_text) = variable
+                .type_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                local_occurrence_types
+                    .entry((path.clone(), symbol))
+                    .or_default()
+                    .entry((span.start, span.length))
+                    .or_default()
+                    .insert(type_text.into());
             }
         } else {
             unscoped_types += 1;
+        }
+    }
+    for ((path, symbol), by_span) in local_occurrence_types {
+        let document = documents
+            .get_mut(&path)
+            .context("missing typed variable document")?;
+        let binding = local_bindings.get(&(path, symbol.clone())).copied();
+        let primary_types: BTreeSet<String> = binding
+            .and_then(|b| by_span.get(&(b.start, b.length)))
+            .cloned()
+            .unwrap_or_else(|| by_span.values().flatten().cloned().collect());
+        let primary_text = primary_types.into_iter().collect::<Vec<_>>().join("\n");
+        if !primary_text.is_empty() {
+            let local = document
+                .locals
+                .get_mut(&symbol)
+                .context("missing local metadata")?;
+            local.signature_documentation = Some(Signature {
+                language: "Erlang".into(),
+                text: primary_text.clone(),
+                ..Default::default()
+            })
+            .into();
+        }
+        for ((start, length), types) in by_span {
+            let text = types.into_iter().collect::<Vec<_>>().join("\n");
+            if !text.is_empty() && text != primary_text {
+                if let Some(occurrence) =
+                    document
+                        .occurrences
+                        .get_mut(&(start, length, symbol.clone()))
+                {
+                    occurrence
+                        .override_documentation
+                        .push(format!("```erlang\n{text}\n```"));
+                }
+            }
         }
     }
     if unscoped_types > 0 {
@@ -522,14 +598,21 @@ pub fn write_atomic(index: &Index, output: &Path, root: &Path) -> Result<()> {
     use protobuf::Message;
 
     let root = root.canonicalize().context("cannot resolve project root")?;
-    let parent = output
-        .parent()
-        .context("output path has no parent directory")?;
+    let parent = match output.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => anyhow::bail!("output path has no parent directory"),
+    };
     let parent = parent
         .canonicalize()
         .context("output directory does not exist")?;
     let filename = output.file_name().context("output path has no filename")?;
     let destination = parent.join(filename);
+    ensure!(
+        !destination.is_dir(),
+        "output path is a directory: {}",
+        destination.display()
+    );
     let resolved = if destination.exists() {
         destination
             .canonicalize()

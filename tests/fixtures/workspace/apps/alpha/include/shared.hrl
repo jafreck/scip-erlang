@@ -3,5 +3,5 @@
 -define(VALUE, 7).
 -define(VALUE(), 9).
 -define(ADD(X), ((X) + ?VALUE)).
--record(shared, {value = 0}).
+-record(shared, {value = 0 :: integer()}).
 -endif.

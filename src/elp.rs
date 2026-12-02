@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
@@ -8,6 +8,12 @@ use serde::Deserialize;
 use crate::glean::Facts;
 
 pub const TESTED_ELP_RELEASE: &str = "2026-11-30";
+
+#[derive(Debug, Default)]
+pub struct ExportOptions {
+    pub erl: Option<PathBuf>,
+    pub escript: Option<PathBuf>,
+}
 
 #[derive(Debug, Deserialize)]
 struct Metrics {
@@ -19,11 +25,26 @@ struct Metrics {
 }
 
 pub fn export(executable: &Path, project: &Path, root: &Path) -> Result<Facts> {
+    export_with_options(executable, project, root, &ExportOptions::default())
+}
+
+pub fn export_with_options(
+    executable: &Path,
+    project: &Path,
+    root: &Path,
+    options: &ExportOptions,
+) -> Result<Facts> {
     let temporary = tempfile::tempdir().context("cannot create ELP export directory")?;
     let destination = temporary.path().join("facts.json");
-    let output = Command::new(executable)
-        .arg("--color")
-        .arg("never")
+    let mut command = Command::new(executable);
+    command.arg("--color").arg("never");
+    if let Some(erl) = &options.erl {
+        command.arg("--erl").arg(erl);
+    }
+    if let Some(escript) = &options.escript {
+        command.arg("--escript").arg(escript);
+    }
+    let output = command
         .arg("glean")
         .arg("--project")
         .arg(project)
@@ -45,7 +66,15 @@ pub fn export(executable: &Path, project: &Path, root: &Path) -> Result<Facts> {
         "ELP failed with {}; no SCIP index was written",
         output.status
     );
-    validate_metrics(&output.stdout, std::fs::metadata(&destination)?.len())?;
+    let actual_bytes = std::fs::metadata(&destination)
+        .with_context(|| {
+            format!(
+                "ELP exited successfully but did not write expected export {}",
+                destination.display()
+            )
+        })?
+        .len();
+    validate_metrics(&output.stdout, actual_bytes)?;
     Facts::read(File::open(&destination).context("cannot open ELP export")?)
 }
 

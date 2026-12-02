@@ -9,7 +9,8 @@
     {
       "name": "beta",
       "dir": "apps/beta",
-      "src_dirs": ["src"]
+      "src_dirs": ["src"],
+      "include_dirs": ["include"]
     }
   ],
   "deps": [

@@ -34,20 +34,42 @@ fn method(name: &str, arity: u32) -> Descriptor {
     }
 }
 
+fn validate_package_component(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty(),
+        "{label} must not be empty or whitespace"
+    );
+    ensure!(
+        value == value.trim(),
+        "{label} {value:?} must not have leading or trailing whitespace"
+    );
+    ensure!(
+        value != ".",
+        "{label} must not be '.' (reserved SCIP empty placeholder)"
+    );
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{label} {value:?} must not contain control characters"
+    );
+    Ok(())
+}
+
 impl Symbols<'_> {
     pub fn application<'a>(&'a self, app: &'a str) -> Result<&'a str> {
         ensure!(
             !app.trim().is_empty(),
             "ELP emitted an empty application name"
         );
-        if app == "unknown" {
+        let resolved = if app == "unknown" {
             self.options.unknown_application.as_deref().context(
                 "ELP could not identify an owning application; configure the ELP project \
                  or supply --application-name to name otherwise unknown applications",
-            )
+            )?
         } else {
-            Ok(app)
-        }
+            app
+        };
+        validate_package_component("application name", resolved)?;
+        Ok(resolved)
     }
 
     pub fn information(&self, declaration: &Declaration) -> Result<SymbolInformation> {
@@ -120,19 +142,20 @@ impl Symbols<'_> {
         } else {
             "hex"
         };
+        let version = match self.options.application_versions.get(app) {
+            Some(version) => {
+                validate_package_component("application version", version)?;
+                version.replace(' ', "  ")
+            }
+            None => String::new(),
+        };
         let symbol = format_symbol(Symbol {
             scheme: "scip-erlang".into(),
             package: Some(Package {
                 manager: manager.into(),
                 // The Rust formatter escapes descriptors, but not package components.
                 name: app.replace(' ', "  "),
-                version: self
-                    .options
-                    .application_versions
-                    .get(app)
-                    .cloned()
-                    .unwrap_or_default()
-                    .replace(' ', "  "),
+                version,
                 ..Default::default()
             })
             .into(),
