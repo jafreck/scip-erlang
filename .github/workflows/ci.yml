@@ -72,3 +72,33 @@ jobs:
           ELP: elp
           SCIP: scip
         run: cargo test --locked --test live -- --ignored
+      - name: Validate determinism and strict integrity on real OSS Erlang corpus
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          BIN="$PWD/target/release/scip-erlang"
+          CORPUS="$RUNNER_TEMP/corpus"
+          mkdir -p "$CORPUS"
+
+          clone_pinned() {
+            local url="$1" sha="$2" dest="$3"
+            git init -q "$dest"
+            git -C "$dest" remote add origin "$url"
+            git -C "$dest" fetch -q --depth 1 origin "$sha"
+            git -C "$dest" checkout -q FETCH_HEAD
+          }
+
+          # 1. eproxus/meck (Rebar3 project with Hex deps & test headers)
+          clone_pinned "https://github.com/eproxus/meck.git" "aab8a5afabdbe2458271bd5e297734b91d466bf8" "$CORPUS/meck"
+          "$BIN" index --project "$CORPUS/meck" --strict-spans --otp-version 27.3 --output "$CORPUS/meck-1.scip"
+          "$BIN" index --project "$CORPUS/meck" --strict-spans --otp-version 27.3 --output "$CORPUS/meck-2.scip"
+          cmp "$CORPUS/meck-1.scip" "$CORPUS/meck-2.scip"
+          scip print --json "$CORPUS/meck-1.scip" | jq -e '([.documents[] | (.occurrences | group_by(.range) | map(select(length > 1))) | select(length > 0)] | length) == 0'
+
+          # 2. ninenines/cowlib (29-module production protocol library via build_info.json)
+          clone_pinned "https://github.com/ninenines/cowlib.git" "58b42bc4de8a6b0d3c00dd4284b6c300fcb31dd2" "$CORPUS/cowlib"
+          printf '{"apps":[{"name":"cowlib","dir":".","src_dirs":["src"],"include_dirs":["include"]}],"deps":[]}\n' > "$CORPUS/cowlib/build_info.json"
+          "$BIN" index --project "$CORPUS/cowlib/build_info.json" --strict-spans --otp-version 27.3 --output "$CORPUS/cowlib-1.scip"
+          "$BIN" index --project "$CORPUS/cowlib/build_info.json" --strict-spans --otp-version 27.3 --output "$CORPUS/cowlib-2.scip"
+          cmp "$CORPUS/cowlib-1.scip" "$CORPUS/cowlib-2.scip"
+          scip print --json "$CORPUS/cowlib-1.scip" | jq -e '([.documents[] | (.occurrences | group_by(.range) | map(select(length > 1))) | select(length > 0)] | length) == 0'

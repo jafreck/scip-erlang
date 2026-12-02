@@ -421,6 +421,7 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                 .push(format!("[Module documentation]({link})"));
         }
     }
+    let mut deferred_headers: Vec<(String, String, Span)> = Vec::new();
     for location in &facts.locations {
         known_file(&facts, location.file)?;
         let symbol = remember(&mut pool, &symbols, &location.declaration)?;
@@ -430,6 +431,10 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
         let document = documents.get_mut(path).context("missing source document")?;
         document.source.slice(location.span)?;
         document.defined.insert(symbol.clone());
+        if matches!(location.declaration, Declaration::Header(_)) {
+            deferred_headers.push((path.clone(), symbol, location.span));
+            continue;
+        }
         if matches!(location.declaration, Declaration::Function(_)) {
             document.scopes.push(Scope {
                 declaration: location.declaration.clone(),
@@ -501,6 +506,31 @@ pub fn build(facts: Facts, options: &IndexOptions) -> Result<IndexOutput> {
                         }
                     }
                 }
+            }
+        }
+    }
+    for (path, symbol, location_span) in deferred_headers {
+        let document = documents
+            .get_mut(&path)
+            .context("missing header document")?;
+        if let Some(span) = document.source.text.chars().next().map(|ch| Span {
+            start: 0,
+            length: ch.len_utf8() as u32,
+        }) {
+            // Skip the synthetic first-character anchor if a real declaration already occupies that exact span.
+            let occupied = document
+                .occurrences
+                .keys()
+                .any(|(start, length, _)| *start == span.start && *length == span.length);
+            if !occupied {
+                document.occurrence(
+                    span,
+                    &symbol,
+                    SymbolRole::Definition as i32,
+                    SyntaxKind::StringLiteral,
+                    None,
+                    Some(location_span),
+                )?;
             }
         }
     }
