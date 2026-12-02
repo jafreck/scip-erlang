@@ -1126,6 +1126,106 @@ fn parses_multi_clause_heads_and_record_fields_across_guards_cases_and_binaries(
     }
 }
 
+#[test]
+fn handles_macro_named_records_and_fields_and_avoids_header_anchor_collisions() {
+    // Idiomatic RabbitMQ/OTP patterns: `-record(?MODULE, ...)`, `-record(?STATE, ...)`, `State#?MODULE.?FUNCTION_NAME`.
+    let code = concat!(
+        "-record(?MODULE, {cfg}).\n",
+        "-record(?STATE, {cfg}).\n",
+        "f(S) -> {S#?MODULE.?FUNCTION_NAME, #?MODULE{cfg = 1}}.\n"
+    );
+    let source = Source::new("ra_log.erl".into(), code.into()).unwrap();
+    let rec_mod: Declaration = serde_json::from_value(json!({
+        "record_": {"key": {"name": "ra_log", "module": "ra_log", "app": "ra"}}
+    }))
+    .unwrap();
+    let line0_end = code.find('\n').unwrap();
+    let s1 = source
+        .identifier_span(
+            Span {
+                start: 0,
+                length: line0_end as u32,
+            },
+            &rec_mod,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.slice(s1).unwrap(), "MODULE");
+
+    let rec_state: Declaration = serde_json::from_value(json!({
+        "record_": {"key": {"name": "[missing name]", "module": "ra_log", "app": "ra"}}
+    }))
+    .unwrap();
+    let line1_start = line0_end + 1;
+    let line1_end = code[line1_start..].find('\n').unwrap();
+    let s2 = source
+        .identifier_span(
+            Span {
+                start: line1_start as u32,
+                length: line1_end as u32,
+            },
+            &rec_state,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.slice(s2).unwrap(), "STATE");
+
+    let macro_field: Declaration = serde_json::from_value(json!({
+        "record_field": {"key": {"record_name": "ra_log", "field_name": "?FUNCTION_NAME", "module": "ra_log", "app": "ra"}}
+    }))
+    .unwrap();
+    let field_pos = code.find(".?FUNCTION_NAME").unwrap();
+    let s3 = source
+        .identifier_span(
+            Span {
+                start: field_pos as u32,
+                length: ".?FUNCTION_NAME".len() as u32,
+            },
+            &macro_field,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.slice(s3).unwrap(), "FUNCTION_NAME");
+
+    // Header file starting immediately with a 1-char function `a() -> ok.` must NOT collide with synthetic header anchor `[0,0,1]`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("t.hrl"), "a() -> ok.\n").unwrap();
+    let minimal = json!([
+        {"predicate": "src.File", "facts": [{"id": 1, "key": "t.hrl"}]},
+        {"predicate": "src.FileLines", "facts": [{"key": {"file": 1, "lengths": [11], "endsInNewline": true}}]},
+        {"predicate": "erlang.DeclarationLocation.2", "facts": [
+            {"key": {"declaration": {"header_": {"key": {"name": "t.hrl", "app": "demo"}}}, "file": 1, "span": {"start": 0, "length": 11}}},
+            {"key": {"declaration": {"func": {"key": {"fqn": {"module": "t.hrl", "name": "a", "arity": 0}, "app": "demo"}}}, "file": 1, "span": {"start": 0, "length": 10}}}
+        ]}
+    ]);
+    let facts = Facts::read(serde_json::to_vec(&minimal).unwrap().as_slice()).unwrap();
+    let index = build(
+        facts,
+        &IndexOptions {
+            root: root.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .index;
+    assert_index_integrity(&index, &root);
+    let doc = &index.documents[0];
+    assert!(
+        doc.symbols
+            .iter()
+            .any(|s| s.symbol == "scip-erlang hex demo . headers/`t.hrl`:")
+    );
+    assert!(
+        doc.symbols
+            .iter()
+            .any(|s| s.symbol == "scip-erlang hex demo . `t.hrl`/a(0).")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn source_overwrite_protection_resolves_symlinked_project_roots() {

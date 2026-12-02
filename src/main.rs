@@ -163,11 +163,6 @@ fn run(args: IndexArgs) -> Result<()> {
             .join(path),
         None => root.join("index.scip"),
     };
-    let mut versions = if args.no_auto_versions {
-        BTreeMap::new()
-    } else {
-        scip_erlang::versions::discover(&root)?.applications
-    };
     let mut cli_versions = BTreeMap::new();
     for (application, version) in args.application_version {
         ensure!(
@@ -176,7 +171,6 @@ fn run(args: IndexArgs) -> Result<()> {
                 .is_none(),
             "duplicate --application-version for {application}"
         );
-        versions.insert(application, version);
     }
     if let Some(otp_version) = &args.otp_version {
         validate_cli_component("--otp-version", otp_version)
@@ -222,6 +216,14 @@ fn run(args: IndexArgs) -> Result<()> {
             )?
         }
     };
+    // Discover versions AFTER ELP runs so dependencies fetched by Rebar3 into `_build/`
+    // or `rebar.lock` are observed identically on the first and subsequent runs.
+    let mut versions = if args.no_auto_versions {
+        BTreeMap::new()
+    } else {
+        scip_erlang::versions::discover(&root)?.applications
+    };
+    versions.extend(cli_versions);
     if project.is_file() {
         protect_input(&output, &project)?;
     }

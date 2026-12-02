@@ -337,11 +337,15 @@ impl Source {
         } else {
             0
         };
+        let stripped = name.trim_start_matches('?');
+        let target_name = if !stripped.is_empty() { stripped } else { name };
         let candidates: Vec<_> = tokens
             .iter()
             .enumerate()
             .skip(skip)
-            .filter(|(_, token)| token.name.as_deref() == Some(name) || token.raw == name)
+            .filter(|(_, token)| {
+                token.name.as_deref() == Some(target_name) || token.raw == target_name
+            })
             .collect();
         let found = candidates.iter().copied().find(|(index, _)| {
             let prev = index.checked_sub(1).map(|i| tokens[i].raw);
@@ -372,6 +376,26 @@ impl Source {
             )
             .then(|| candidates.first().copied())
             .flatten()
+        });
+        // Support idiomatic Erlang macro-named records such as `-record(?MODULE, {...}).`,
+        // `-record(?STATE, {...}).`, and `#?MODULE{...}`, where the source holds `?MACRO`.
+        let found = found.or_else(|| {
+            if !matches!(declaration, Some(Declaration::Record(_))) {
+                return None;
+            }
+            tokens.iter().enumerate().skip(skip).find(|(index, token)| {
+                token.name.is_some()
+                    && index
+                        .checked_sub(1)
+                        .is_some_and(|prev| tokens[prev].raw == "?")
+                    && if definition {
+                        *index == skip + 1
+                    } else {
+                        index
+                            .checked_sub(2)
+                            .is_some_and(|prev2| tokens[prev2].raw == "#")
+                    }
+            })
         });
         let (_, token) = found.with_context(|| {
             format!(
